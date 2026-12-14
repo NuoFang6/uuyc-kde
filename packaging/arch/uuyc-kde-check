@@ -1,0 +1,32 @@
+#!/bin/sh
+# 查看兼容服务的状态与日志。
+set -eu
+
+UNITS='uuyc-kde-bridge.service uuyc-kde-clipboard.service'
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+
+case "${1:-}" in
+    status)
+        systemctl --user --no-pager status $UNITS 2>/dev/null || true
+        ;;
+
+    doctor)
+        printf '%s\n' '── 最近日志 ──'
+        journalctl --user -u uuyc-kde-bridge -u uuyc-kde-clipboard -n 30 --no-pager 2>/dev/null |
+            grep -v 'AtSpiAdaptor' || true
+        ;;
+
+    ''|-h|--help|help)
+        cat <<'EOF'
+用法：uuyc-kde-check <命令>
+
+  status     查看服务状态
+  doctor     查看最近日志，排错用
+EOF
+        ;;
+
+    *)
+        die "未知命令：$1（试试 uuyc-kde-check --help）"
+        ;;
+esac

@@ -1,0 +1,157 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "手动构建的版本号（仅用于产物命名，不会创建 Release）"
+        required: false
+        default: "v0.0.0-dev"
+
+permissions:
+  contents: read
+
+# 避免同一 ref 的两次运行同时发布或覆盖 Release 产物。
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # 先做静态检查，语法或 shell 错误不值得占用构建时间
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: 语法检查
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m py_compile native-linux-kde-fix/scripts/*.py
+          bash -n native-linux-kde-fix/build.sh
+          bash -n native-linux-kde-fix/scripts/build-clipboard-bridge.sh
+          bash -n packaging/arch/PKGBUILD
+          bash -n packaging/arch/uuyc-kde.install
+          sh -n packaging/arch/uuyc-kde-check
+          echo "全部通过"
+
+  build:
+    name: Build x86_64
+    needs: check
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+      # kwin_wayland 带 cap_sys_nice 文件能力；容器默认能力集不含 CAP_SYS_NICE
+      # 时 exec 会返回 EPERM，自检里的无头 KWin 无法启动。
+      options: --cap-add=SYS_NICE
+    steps:
+      - name: 安装打包工具、构建与测试依赖
+        run: |
+          pacman -Syu --noconfirm --needed archlinux-keyring
+          pacman -S --noconfirm --needed base-devel git \
+            gcc pkgconf dbus wayland libx11 libxfixes bash \
+            python-gobject kscreen xdg-desktop-portal xdg-desktop-portal-kde \
+            pipewire xorg-server-xvfb xclip xorg-xprop kwin ffmpeg
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # makepkg 拒绝以 root 运行
+      - name: 建一个非 root 用户
+        run: |
+          useradd -m builder
+          install -d -m 0700 -o builder -g builder /tmp/uurb-runtime
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+
+      # 先跑自检，失败则阻止发布。
+      - name: 运行自检测试
+        run: |
+          su -m builder -c 'cd "$GITHUB_WORKSPACE/native-linux-kde-fix" && \
+            XDG_RUNTIME_DIR=/tmp/uurb-runtime sh test.sh'
+
+      - name: 构建 Arch 包
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version }}
+        run: |
+          set -euo pipefail
+          VER="${VERSION#v}"
+          [ -n "$VER" ] || VER="0.0.0_dev"
+          # makepkg 不允许 pkgver 含连字符，用下划线代替。
+          VER="${VER//-/_}"
+          cp -a packaging/arch /tmp/arch
+          # 用当前检出的源码构建，而不是某个远端 tag：
+          # 这样发布产物与本提交一致，workflow_dispatch 也不要求存在同名 tag。
+          # 只改 git 源指向，保留客户端 .deb 等本地源文件。
+          sed -i "s|^_repo_root=.*|_repo_root=$GITHUB_WORKSPACE|" /tmp/arch/PKGBUILD
+          sed -i "s|^pkgver=.*|pkgver=$VER|" /tmp/arch/PKGBUILD
+          sed -i "s|^pkgrel=.*|pkgrel=1|" /tmp/arch/PKGBUILD
+          chown -R builder:builder /tmp/arch
+          su -m builder -c 'cd /tmp/arch && makepkg -f --noconfirm --nodeps'
+          mkdir -p dist
+          pkg=$(ls /tmp/arch/uuyc-kde-*.pkg.tar.zst | head -1)
+          cp "$pkg" "dist/uuyc-kde_${VER}_linux_amd64.pkg.tar.zst"
+          ls -la dist
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: arch-package
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 下载产物
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 生成校验和
+        run: |
+          cd dist
+          sha256sum * > checksums.txt
+          cat checksums.txt
+
+      - name: 发布
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: uuyc-kde ${{ github.ref_name }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            dist/*.pkg.tar.zst
+            dist/checksums.txt
+          body: |
+            ## 安装
+
+            UU 远程 Linux 客户端 + KDE Plasma Wayland 兼容层，**系统级** Arch 包。包内已含客户端，会替换 AUR 的 `uuyc-bin`；客户端由第三方从官方 `.deb` 打包，非官方维护。
+
+            ```sh
+            sudo pacman -U ./uuyc-kde_<version>_linux_amd64.pkg.tar.zst
+            ```
+
+            安装后无需额外设置。兼容服务在启动 UU 客户端时自动拉起；首次启动会在 KDE 弹出屏幕共享授权框，请选择要共享的显示器并勾选「记住」。
+
+            | 命令 | 作用 |
+            |---|---|
+            | `uuyc-kde-check status` | 查看服务状态 |
+            | `uuyc-kde-check doctor` | 查看最近日志 |
+
+            安装位置：`/opt/uuyc/`、`/usr/lib/uuyc/`、`/usr/lib/uuyc-kde/`、`/usr/lib/systemd/{user,system}/`、`/usr/bin/uuyc-kde-check`。
+
+            校验：`sha256sum -c checksums.txt`

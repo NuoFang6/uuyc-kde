@@ -1,0 +1,12 @@
+build/
+__pycache__/
+*.pyc
+
+# packaging/arch/PKGBUILD 产生的 makepkg 产物
+*.pkg.tar.*
+*.pkg.tar.*.sig
+/packaging/arch/src/
+/packaging/arch/pkg/
+/packaging/arch/uuyc-kde/
+/packaging/arch/*.deb
+/packaging/arch/.SRCINFO
