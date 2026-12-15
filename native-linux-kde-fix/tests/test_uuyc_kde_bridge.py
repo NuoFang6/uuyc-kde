@@ -101,6 +101,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(physical[0][1][0][1:3], (1920, 1080))
         self.assertEqual(logical[0][:3], (100, 20, 1.25))
         self.assertEqual(properties['layout-mode'], 1)
+        self.assertTrue(properties['supports-changing-layout-mode'])
 
     def test_native_layout_retains_165_hz_and_rotated_outputs(self):
         size = dict(width=1920, height=1080)
@@ -319,6 +320,53 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(worker.bus.call_sync.call_count, 1)
         worker.loop.quit.assert_called_once_with()
 
+    def test_apply_monitors_config_verifies_and_applies_single_monitor(self):
+        worker = bridge.Bridge.__new__(bridge.Bridge)
+        worker.layout = dict(serial=7, monitors=[monitor()])
+        new_layout = dict(serial=8, monitors=[monitor()])
+        request = [(100, 20, 1.5, 1, True, [('eDP-1', '1', {})])]
+        with patch.object(bridge, 'apply_kscreen_config') as apply, \
+             patch.object(bridge, 'layout_state', return_value=new_layout), \
+             patch.object(bridge.GLib, 'idle_add') as idle, \
+             patch.object(bridge, 'log'):
+            worker.apply_monitors_config((7, 0, request, {}))
+            apply.assert_not_called()
+            worker.apply_monitors_config((7, 1, request, {}))
+            apply.assert_called_once_with([
+                'output.eDP-1.mode.1', 'output.eDP-1.scale.1.5',
+                'output.eDP-1.rotation.left', 'output.eDP-1.position.100,20'])
+            idle.assert_called_once_with(worker._apply_layout, new_layout, None)
+
+    def test_apply_monitors_config_restores_on_failure(self):
+        worker = bridge.Bridge.__new__(bridge.Bridge)
+        worker.layout = dict(serial=7, monitors=[monitor()])
+        request = [(100, 20, 1.5, 0, True, [('eDP-1', '1', {})])]
+        with patch.object(bridge, 'apply_kscreen_config',
+                          side_effect=[RuntimeError('apply failed'), None]) as apply, \
+             patch.object(bridge, 'log') as log:
+            with self.assertRaisesRegex(RuntimeError, 'apply failed'):
+                worker.apply_monitors_config((7, 1, request, {}))
+        self.assertEqual(apply.call_count, 2)
+        self.assertEqual(apply.call_args_list[1].args[0], [
+            'output.eDP-1.mode.1', 'output.eDP-1.scale.1.25',
+            'output.eDP-1.rotation.none', 'output.eDP-1.position.100,20'])
+        log.assert_any_call('display_config_apply_failed', method=1, reason='apply failed')
+
+    def test_apply_monitors_config_rejects_unsupported_layouts(self):
+        worker = bridge.Bridge.__new__(bridge.Bridge)
+        worker.layout = dict(serial=7, monitors=[monitor()])
+        cases = [
+            (8, 0, [(100, 20, 1.25, 0, True, [('eDP-1', '1', {})])], {}),
+            (7, 0, [(100, 20, 1.25, 0, True, [('eDP-1', '1', {}), ('DP-1', '1', {})])], {}),
+            (7, 0, [(100, 20, 1.25, 0, True, [('eDP-1', '99', {})])], {}),
+            (7, 0, [], {}),
+        ]
+        with patch.object(bridge, 'log'):
+            for args in cases:
+                with self.subTest(args=args):
+                    with self.assertRaises(RuntimeError):
+                        worker.apply_monitors_config(args)
+
     def test_layout_state_rejects_missing_current_mode(self):
         output = dict(name='eDP-1', connected=True, enabled=True, currentModeId='1',
                       modes=[dict(id='2', size=dict(width=1920, height=1080), refreshRate=60)],
@@ -413,12 +461,15 @@ def private_contract():
     try:
         state = call(bridge.DC, '/org/gnome/Mutter/DisplayConfig', bridge.DC, 'GetCurrentState')
         check(state[0] == 7, 'display serial')
+        request = [(100, 20, 1.25, 0, True, [('eDP-1', '1', {})])]
+        call(bridge.DC, '/org/gnome/Mutter/DisplayConfig', bridge.DC, 'ApplyMonitorsConfig',
+             '(uua(iiduba(ssa{sv}))a{sv})', (7, 0, request, {}))
         try:
             call(bridge.DC, '/org/gnome/Mutter/DisplayConfig', bridge.DC, 'ApplyMonitorsConfig',
-                 '(uua(iiduba(ssa{sv}))a{sv})', (7, 0, [], {}))
-            check(False, 'ApplyMonitorsConfig must be rejected')
+                 '(uua(iiduba(ssa{sv}))a{sv})', (8, 0, request, {}))
+            check(False, 'stale ApplyMonitorsConfig serial must be rejected')
         except bridge.GLib.Error as error:
-            check('NotSupported' in str(error), 'ApplyMonitorsConfig error: %s' % error)
+            check('serial' in str(error), 'ApplyMonitorsConfig error: %s' % error)
         rd = call(bridge.RD, '/org/gnome/Mutter/RemoteDesktop', bridge.RD, 'CreateSession')[0]
         session_id = call(bridge.RD, rd, 'org.freedesktop.DBus.Properties', 'Get', '(ss)',
                           (bridge.RD + '.Session', 'SessionId'))[0]

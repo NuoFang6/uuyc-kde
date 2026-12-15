@@ -1,5 +1,5 @@
 """两套私有 Xvfb 上的剪贴板桥测试：分别代替 UU 的显示与桌面的 Xwayland。
-不需要 Wine：用 xclip 扮演应用，用一个原生 Xlib 客户端扮演永不响应的所有者。"""
+用 xclip 扮演应用，用一个原生 Xlib 客户端扮演永不响应的所有者。"""
 import ctypes
 import ctypes.util
 import os
@@ -10,11 +10,10 @@ import subprocess
 import tempfile
 import time
 import unittest
-import urllib.parse
 
 
 ROOT = Path(__file__).resolve().parents[1]
-TOOLS = ("Xvfb", "xclip", "xprop")
+TOOLS = ("Xvfb", "xclip")
 
 
 def start_xvfb(environment):
@@ -81,15 +80,6 @@ class ClipboardBridgeTests(unittest.TestCase):
         cls.executable = cls.build / "uu-clipboard-bridge"
         subprocess.run(["bash", str(ROOT / "scripts/build-clipboard-bridge.sh"), str(cls.build)],
                        check=True, cwd=ROOT)
-        # 代替 Wine 运行 uu-clipboard-files.exe：把一个文件保存进给定的
-        # Z:\ 目录，延迟时间取自 "delay" 文件。
-        (cls.build / "uu-clipboard-files.exe").write_bytes(b"")
-        cls.wine = cls.build / "wine"
-        cls.wine.write_text("#!/bin/sh\n"
-                            "directory=$(printf '%s' \"$2\" | sed 's/^Z://; s|\\\\|/|g')\n"
-                            "sleep \"$(cat \"$XDG_CACHE_HOME/delay\" 2>/dev/null || echo 0)\"\n"
-                            "printf 'phone bytes' > \"$directory/phone file.pdf\"\n")
-        cls.wine.chmod(0o755)
 
     @classmethod
     def tearDownClass(cls):
@@ -99,14 +89,9 @@ class ClipboardBridgeTests(unittest.TestCase):
         self.environment = {key: value for key, value in os.environ.items() if key != "XAUTHORITY"}
         self.cache = tempfile.TemporaryDirectory()
         self.addCleanup(self.cache.cleanup)
-        # 不连接会话总线：传输通知不能送到真实桌面。
-        self.environment.update(WINELOADER=str(self.wine), WINEPREFIX=self.cache.name,
-                                XDG_CACHE_HOME=self.cache.name,
+        self.environment.update(XDG_CACHE_HOME=self.cache.name,
                                 DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent",
-                                UURB_CLIPBOARD_KEEP_SECONDS="2",
                                 UURB_CLIPBOARD_WAYLAND="0")
-        self.stale = Path(self.cache.name) / "uurb-clipboard" / "files-stale"
-        self.stale.mkdir(parents=True)
         self.servers = []
         self.uu = self.start_display()
         self.desktop = self.start_display()
@@ -162,12 +147,12 @@ class ClipboardBridgeTests(unittest.TestCase):
         self.copy(self.desktop, "desktop copy")
         self.wait_for(lambda: self.paste(self.uu) == "desktop copy", "desktop copy did not reach UU")
         self.assertFalse(self.bridge_owns(self.desktop))
-        # Wine 把刚导入的内容又放回 UU 的剪贴板：这是一次回声。
+        # UU 侧把刚导入的内容又放回剪贴板：这是一次回声。
         self.copy(self.uu, "desktop copy")
         self.wait_for(lambda: b"unchanged uu->desktop" in self.read_log(), "echo was not recognised")
         self.assertFalse(self.bridge_owns(self.desktop))
-        self.copy(self.uu, "phone copy")
-        self.wait_for(lambda: self.paste(self.desktop) == "phone copy", "phone copy did not reach desktop")
+        self.copy(self.uu, "remote copy")
+        self.wait_for(lambda: self.paste(self.desktop) == "remote copy", "remote copy did not reach desktop")
         self.assertTrue(self.bridge_owns(self.desktop))
 
     def test_falls_back_when_wayland_socket_is_unavailable(self):
@@ -192,110 +177,10 @@ class ClipboardBridgeTests(unittest.TestCase):
         self.assertEqual(self.paste(self.uu, "text/uri-list"),
                          "file:///home/fixture/a%20b.txt\r\nfile:///home/fixture/c\r\n")
 
-    @staticmethod
-    def descriptor(*names):
-        """构造 FILEGROUPDESCRIPTORW：条目数，随后每项 592 字节的描述符，
-        UTF-16 名称位于第 72 字节。"""
-        data = struct.pack("<I", len(names))
-        for name in names:
-            encoded = name.encode("utf-16-le")
-            data += bytes(72) + encoded + bytes(520 - len(encoded))
-        return data
-
-    def paste_files(self):
-        """像文件管理器那样粘贴，返回列出的路径。"""
-        listing = self.paste(self.desktop, "x-special/gnome-copied-files")
-        action, *uris = listing.split("\n")
-        self.assertEqual(action, "copy")
-        return [Path(urllib.parse.unquote(uri[len("file://"):])) for uri in uris]
-
-    def offer_phone_file(self):
-        self.copy(self.uu, self.descriptor("phone file.pdf"), "FileGroupDescriptorW")
-        self.wait_for(lambda: b"offered uu->desktop" in self.read_log(), "phone file was not offered")
-
-    def test_phone_files_are_saved_only_when_pasted(self):
-        self.offer_phone_file()
-        self.assertEqual(self.paste(self.desktop, "TARGETS").split(),
-                         ["TARGETS", "TIMESTAMP", "x-special/gnome-copied-files", "text/uri-list"])
-        # 剪贴板管理器按文本读取；这里没有文本，也不应触发任何取数。
-        self.assertIsNone(self.paste(self.desktop))
-        time.sleep(0.5)
-        self.assertNotIn(b"saving files", self.read_log())
-        [path] = self.paste_files()
-        self.assertEqual(path.name, "phone file.pdf")
-        self.assertEqual(path.read_bytes(), b"phone bytes")
-        self.assertEqual(self.paste(self.desktop, "text/uri-list"), path.as_uri() + "\r\n")
-
-    def test_paste_waits_for_phone_files_being_saved(self):
-        (Path(self.cache.name) / "delay").write_text("1")
-        self.offer_phone_file()
-        started = time.monotonic()
-        [path] = self.paste_files()
-        self.assertGreater(time.monotonic() - started, 0.5)
-        self.assertEqual(path.read_bytes(), b"phone bytes")
-
-    def test_copying_the_same_files_again_keeps_saving(self):
-        (Path(self.cache.name) / "delay").write_text("1")
-        self.offer_phone_file()
-        paste = subprocess.Popen(["xclip", "-display", self.desktop, "-selection", "clipboard", "-o",
-                                  "-t", "x-special/gnome-copied-files"], env=self.environment,
-                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        self.wait_for(lambda: b"saving files" in self.read_log(), "paste did not start saving")
-        self.copy(self.uu, self.descriptor("phone file.pdf"), "FileGroupDescriptorW")
-        self.wait_for(lambda: b"same files copied again" in self.read_log(), "same copy was not recognised")
-        self.assertIn(b"phone%20file.pdf", paste.communicate(timeout=5)[0])
-        self.assertNotIn(b"abandoned", self.read_log())
-
-    def test_unused_saved_files_are_removed_and_saved_again(self):
-        self.offer_phone_file()
-        [path] = self.paste_files()
-        self.assertTrue(path.exists())
-        self.wait_for(lambda: not path.exists(), "unused saved file was kept", seconds=5)
-        self.assertEqual(self.paste_files(), [path])
-        self.assertEqual(path.read_bytes(), b"phone bytes")
-
-    def test_saved_files_of_an_earlier_bridge_are_removed(self):
-        self.assertFalse(self.stale.exists())
-
-    def test_a_paste_that_gave_up_does_not_end_the_bridge(self):
-        (Path(self.cache.name) / "delay").write_text("1")
-        self.offer_phone_file()
-        paste = subprocess.Popen(["xclip", "-display", self.desktop, "-selection", "clipboard", "-o",
-                                  "-t", "x-special/gnome-copied-files"], env=self.environment,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.wait_for(lambda: b"saving files" in self.read_log(), "paste did not start saving")
-        paste.kill()
-        paste.wait()
-        # 应答已消失的请求方会触发 X error，并被记录到日志。
-        self.wait_for(lambda: b"X error" in self.read_log(), "late answer raised no X error", seconds=5)
-        self.copy(self.desktop, "after")
-        self.wait_for(lambda: self.paste(self.uu) == "after", "bridge stopped serving")
-        self.assertEqual(self.read_log().count(b"bridge connected"), 1)
-
-    def test_names_windows_would_alter_or_refuse_are_not_offered(self):
-        hostile = ["..", ".", "...", "trailing.", "trailing ", "C:x", "a<b", "q?", "star*", "pipe|x"]
-        for count, name in enumerate(hostile, 1):
-            self.copy(self.uu, self.descriptor(name), "FileGroupDescriptorW")
-            self.wait_for(lambda: self.read_log().count(b"unsupported files") == count, "accepted " + name)
-        self.assertFalse(self.bridge_owns(self.desktop))
-
-    def test_unreadable_file_list_is_not_offered(self):
-        self.copy(self.uu, "descriptor", "FileGroupDescriptorW")
-        self.wait_for(lambda: b"unsupported files" in self.read_log(), "bad file list was not refused")
-        self.assertFalse(self.bridge_owns(self.desktop))
-
     def test_paste_in_progress_is_not_copied(self):
         self.copy(self.desktop, "typed text", "application/x-uurb-transient")
         self.wait_for(lambda: b"transient on desktop" in self.read_log(), "transient selection was copied")
         self.assertIsNone(self.paste(self.uu))
-
-    def test_touches_uu_root_so_wine_flushes_its_selection(self):
-        def touched(display):
-            result = subprocess.run(["xprop", "-display", display, "-root", "UURB_CLIPBOARD_WAKE"],
-                                    env=self.environment, capture_output=True, text=True)
-            return "UURB_CLIPBOARD_WAKE(CARDINAL)" in result.stdout
-        self.wait_for(lambda: touched(self.uu), "UU root property was never touched")
-        self.assertFalse(touched(self.desktop))
 
     def test_same_content_is_reoffered_after_clipboard_is_cleared(self):
         self.copy(self.desktop, "same clipboard content")

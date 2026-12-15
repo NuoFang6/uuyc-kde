@@ -42,6 +42,20 @@ class DesktopBackendTests(unittest.TestCase):
         self.assertNotIn('QT_LINUX_ACCESSIBILITY_ALWAYS_ON', env)
         self.assertNotIn('AT_SPI_BUS_ADDRESS', env)
 
+    def test_apply_kscreen_config_runs_clean_command(self):
+        with patch.object(db.subprocess, 'run', return_value=Mock()) as run:
+            db.apply_kscreen_config(['output.eDP-1.scale.1.25'])
+        self.assertEqual(run.call_args.args[0],
+                         ['kscreen-doctor', 'output.eDP-1.scale.1.25'])
+        self.assertEqual(run.call_args.kwargs['env']['QT_ACCESSIBILITY'], '0')
+        self.assertTrue(run.call_args.kwargs['check'])
+
+    def test_apply_kscreen_config_reports_failure(self):
+        error = subprocess.CalledProcessError(1, ['kscreen-doctor'], stderr='invalid output')
+        with patch.object(db.subprocess, 'run', side_effect=error):
+            with self.assertRaisesRegex(RuntimeError, 'invalid output'):
+                db.apply_kscreen_config(['output.eDP-1.scale.1.25'])
+
     def test_plasma_state_raises_after_four_failures(self):
         with patch.object(db.subprocess, 'run',
                           side_effect=subprocess.TimeoutExpired(['kscreen-doctor'], 5)) as run, \

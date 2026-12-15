@@ -21,7 +21,7 @@ import time
 
 from gi.repository import Gio, GLib, GLibUnix
 
-from desktop_backend import plasma_state, plasma_wayland
+from desktop_backend import apply_kscreen_config, plasma_state, plasma_wayland
 import portal_state as restore
 
 RD = 'org.gnome.Mutter.RemoteDesktop'
@@ -34,6 +34,7 @@ CAST = 'org.freedesktop.portal.ScreenCast'
 STATE_SIGNATURE = '(ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv})'
 LAYOUT_REFRESH_SECONDS = 15
 DISPLAY_QUERY_LOG_INTERVAL_SECONDS = 60
+ROTATION_NAMES = {0: 'none', 1: 'left', 2: 'inverted', 3: 'right'}
 
 
 class WaylandProxy:
@@ -193,7 +194,8 @@ def display_state(layout):
         logical.append((monitor['logical_x'], monitor['logical_y'], float(monitor['scale']),
                         monitor['transform'], monitor['primary'], [identity], {}))
     return GLib.Variant(STATE_SIGNATURE, (layout['serial'], monitors, logical,
-                        {'layout-mode': GLib.Variant('u', 1)}))
+                        {'layout-mode': GLib.Variant('u', 1),
+                         'supports-changing-layout-mode': GLib.Variant('b', True)}))
 
 
 def layout_state():
@@ -476,18 +478,134 @@ class Bridge:
         else:
             self.query_suppressed += 1
 
+    @staticmethod
+    def monitor_modes(monitor):
+        return monitor.get('modes') or [dict(
+            id=monitor['mode'], width=monitor['width'], height=monitor['height'],
+            refresh=monitor['refresh'], preferred=True)]
+
+    @staticmethod
+    def kscreen_arguments(specs):
+        arguments = []
+        for connector in sorted(specs):
+            spec = specs[connector]
+            arguments.extend((
+                f'output.{connector}.mode.{spec["mode"]}',
+                f'output.{connector}.scale.{format(spec["scale"], ".6f").rstrip("0").rstrip(".")}',
+                f'output.{connector}.rotation.{ROTATION_NAMES[spec["transform"]]}',
+                f'output.{connector}.position.{spec["x"]},{spec["y"]}',
+            ))
+        return arguments
+
+    def apply_monitors_config(self, args):
+        if not isinstance(args, tuple) or len(args) != 4:
+            raise RuntimeError('Invalid ApplyMonitorsConfig arguments')
+        serial, method, logical_monitors, properties = args
+        if type(serial) is not int:
+            raise RuntimeError('Invalid monitor configuration serial')
+        if not isinstance(logical_monitors, list) or not isinstance(properties, dict):
+            raise RuntimeError('Invalid ApplyMonitorsConfig arguments')
+        log('display_config_request', serial=serial, method=method,
+            logical_monitors=len(logical_monitors))
+        if serial != self.layout['serial']:
+            raise RuntimeError('Invalid monitor configuration serial')
+        if method not in (0, 1, 2):
+            raise RuntimeError(f'Unsupported monitor configuration method {method}')
+        current_monitors = {m['connector']: m for m in self.layout['monitors']}
+        if not current_monitors:
+            raise RuntimeError('No KDE monitor available')
+        desired = {}
+        requested_primary = None
+        for logical in logical_monitors:
+            if not isinstance(logical, (tuple, list)) or len(logical) != 6:
+                raise RuntimeError('Invalid logical monitor')
+            x, y, scale, transform, primary, physicals = logical
+            if type(x) is not int or type(y) is not int:
+                raise RuntimeError('Invalid logical monitor position')
+            if type(scale) not in (int, float) or not math.isfinite(scale) or not 0.5 <= scale <= 4:
+                raise RuntimeError('Invalid logical monitor scale')
+            if type(transform) is not int or transform not in ROTATION_NAMES:
+                raise RuntimeError('Unsupported logical monitor transform')
+            if type(primary) is not bool:
+                raise RuntimeError('Invalid logical monitor primary flag')
+            if not isinstance(physicals, list) or len(physicals) != 1:
+                raise RuntimeError('Mirrored or spanning logical monitors are not supported')
+            physical = physicals[0]
+            if not isinstance(physical, (tuple, list)) or len(physical) != 3:
+                raise RuntimeError('Invalid physical monitor')
+            connector, mode_id, monitor_properties = physical
+            if (not isinstance(connector, str) or not isinstance(mode_id, str) or
+                    not isinstance(monitor_properties, dict)):
+                raise RuntimeError('Invalid physical monitor')
+            monitor = current_monitors.get(connector)
+            if monitor is None:
+                raise RuntimeError(f'Unsupported output {connector}')
+            if connector in desired:
+                raise RuntimeError(f'Duplicate output {connector}')
+            mode = next((entry for entry in self.monitor_modes(monitor)
+                         if str(entry['id']) == mode_id), None)
+            if mode is None:
+                raise RuntimeError(f'Unknown mode {mode_id} for output {connector}')
+            desired[connector] = dict(monitor=monitor, mode=str(mode['id']), x=x, y=y,
+                                      scale=float(scale), transform=transform, primary=primary)
+            if primary:
+                if requested_primary is not None:
+                    raise RuntimeError('Multiple primary monitors')
+                requested_primary = connector
+        if set(desired) != set(current_monitors):
+            raise RuntimeError('Disabling or adding monitors is not supported')
+        current_primary = next((connector for connector, monitor in current_monitors.items()
+                                if monitor.get('primary')), None)
+        if requested_primary != current_primary:
+            raise RuntimeError('Changing primary monitor is not supported')
+        requested_arguments = self.kscreen_arguments(desired)
+        if method == 0:
+            log('display_config_verified', monitors=sorted(desired))
+            return
+        current_specs = {
+            connector: dict(monitor=monitor, mode=str(monitor['mode']),
+                            x=monitor['logical_x'], y=monitor['logical_y'], scale=float(monitor['scale']),
+                            transform=monitor['transform'], primary=bool(monitor.get('primary')))
+            for connector, monitor in current_monitors.items()
+        }
+        try:
+            apply_kscreen_config(requested_arguments)
+        except Exception as error:
+            try:
+                apply_kscreen_config(self.kscreen_arguments(current_specs))
+            except Exception as restore_error:
+                log('display_config_restore_failed', reason=str(restore_error))
+            log('display_config_apply_failed', method=method, reason=str(error))
+            raise
+        log('display_config_applied', method=method,
+            monitors=[dict(connector=connector, mode=spec['mode'], scale=spec['scale'],
+                           transform=spec['transform'])
+                      for connector, spec in sorted(desired.items())])
+        try:
+            new_layout = layout_state()
+        except Exception as error:
+            log('display_config_refresh_failed', reason=str(error))
+            return
+        if new_layout['serial'] != self.layout['serial']:
+            GLib.idle_add(self._apply_layout, new_layout, None)
+
     def dispatch(self, connection, sender, path, iface, name, params, invocation):
         try:
             if iface == DC:
-                if name != 'GetCurrentState':
-                    if name not in self.unsupported_config_methods:
-                        self.unsupported_config_methods.add(name)
-                        log('display_config_unsupported', method=name)
-                    invocation.return_dbus_error('org.freedesktop.DBus.Error.NotSupported',
-                                                 f'DisplayConfig method {name} is not supported')
+                if name == 'GetCurrentState':
+                    self.log_display_query(sender)
+                    invocation.return_value(self.current_display_state())
                     return
-                self.log_display_query(sender)
-                invocation.return_value(self.current_display_state())
+                if name == 'ApplyMonitorsConfig':
+                    self.authorize_caller(sender)
+                    self.apply_monitors_config(params.unpack())
+                    invocation.return_value(None)
+                    return
+                if name not in self.unsupported_config_methods:
+                    self.unsupported_config_methods.add(name)
+                    log('display_config_unsupported', method=name)
+                invocation.return_dbus_error('org.freedesktop.DBus.Error.NotSupported',
+                                             f'DisplayConfig method {name} is not supported')
                 return
             self.authorize_caller(sender)
             item = self.objects[path]

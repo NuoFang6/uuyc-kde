@@ -163,7 +163,7 @@ class NativeWaylandClipboardTests(unittest.TestCase):
         self.wait_for(lambda: b'transient on desktop' in self.read_log())
         self.assertEqual(self.paste(), b'keep clipboard')
 
-    def test_bridge_marker_keeps_phone_files_lazy(self):
+    def test_bridge_marker_is_not_republished(self):
         self.copy_native({'text/plain': b'keep clipboard'})
         self.wait_for(lambda: self.paste() == b'keep clipboard')
         self.copy_native({'text/uri-list': b'file:///tmp/not-downloaded-yet\r\n',

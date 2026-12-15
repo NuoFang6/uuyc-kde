@@ -1,15 +1,12 @@
-/* 在 UU 私有 X display 与桌面剪贴板之间双向桥接 CLIPBOARD。
+/* 在 UU 的 X display 与桌面剪贴板之间双向桥接 CLIPBOARD。
  *
- * UU 跑在独立 Xvfb 上，Wine 剪贴板（含手机同步）在该 display，桌面程序用原生
- * Wayland 剪贴板。KDE 下直接监听 ext-data-control-v1：KWin 仅在 X11 窗口获得
- * 焦点时把原生复制暴露给 Xwayland；XFixes 是其他合成器的兜底，也是发往桌面的
- * 方向。任一侧换 owner 时取回本桥认识的格式（UTF-8 文本、文件列表、PNG）供给
- * 另一侧，Wine 再把文件列表与 PNG 转成 CF_HDROP 和位图。较新的变化优先，对方
- * 已持有的内容不再供给，两侧不会回声。手机文件是 Windows 虚拟文件，只在粘贴时
- * 由 uu-clipboard-files.exe 保存。两端 display 运行时发现（UU 取自
- * GameViewerServer.exe 的环境，桌面取自 Xwayland 命令行），断开后由监督循环
- * 重连。Wine 的剪贴板请求有时要等 X 事件，桥接定期触碰 UU display 的 root
- * property 唤醒它。日志只记格式大小与摘要，不记剪贴板内容。 */
+ * 当前原生 Linux 版 UU GUI 运行在 XWayland，桌面应用使用原生 Wayland 剪贴板。
+ * KDE 下直接监听 ext-data-control-v1：KWin 仅在 X11 窗口获得焦点时把原生复制
+ * 暴露给 Xwayland；XFixes 是其他合成器的兜底，也是发往桌面的方向。任一侧换
+ * owner 时取回本桥认识的格式（UTF-8 文本、文件列表、PNG）供给另一侧。较新的
+ * 变化优先，对方已持有的内容不再供给，两侧不会回声。显式双 display 模式用于
+ * 测试；--auto/--native-x11 在当前用户 Xwayland 上共用同一个 display。断开后
+ * 由监督循环重连。日志只记格式大小与摘要，不记剪贴板内容。 */
 #define _GNU_SOURCE
 
 #include <X11/Xatom.h>
@@ -21,9 +18,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <ftw.h>
 #include <inttypes.h>
-#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -42,7 +37,6 @@
 #define MAX_FORMAT_BYTES (12u << 20)
 #define TRANSFER_TIMEOUT_MS 5000
 #define RETRY_SECONDS 2
-#define WINE_WAKE_MS 250
 #define MAX_WAYLAND_MIMES 256
 
 /* 在 display 之间复制的目标名；atom 按 X 服务器分别解析。 */
@@ -55,9 +49,6 @@ static const char *const copied_targets[] = {
  * selection；它不是一次复制。 */
 #define TRANSIENT_TARGET "application/x-uurb-transient"
 #define BRIDGE_TARGET "application/x-uurb-clipboard-bridge"
-
-/* 手机文件要完整保存后，桌面才能粘贴。 */
-#define MAX_SAVED_FILE_BYTES "1073741824"
 
 struct format {
     char name[48];
@@ -92,7 +83,7 @@ struct side {
     Window window;
     int xfixes_event;
     struct side *other;
-    Atom clipboard, targets, incr, timestamp, transfer, wake;
+    Atom clipboard, targets, incr, timestamp, transfer;
     /* 本侧当前作为 CLIPBOARD owner 供给的格式。 */
     struct format formats[MAX_FORMATS];
     int format_count;
@@ -106,28 +97,8 @@ struct side {
     Window pending_owner;
     Time pending_time;
     int64_t pending_ms;
-    /* 仅 UU 侧：如何在 UU 的 Wine prefix 中运行辅助程序。 */
-    char wine_loader[PATH_MAX], wine_prefix[PATH_MAX], lang[64];
 };
 
-/* UU 以 Windows 虚拟文件提供的手机文件，按名字供给桌面。粘贴请求到来前
- * 不传输任何数据；粘贴在 `deferred` 中等待 uu-clipboard-files.exe 保存到
- * `directory`。保存的文件闲置一段时间后删除，之后的粘贴会重新保存。 */
-#define MAX_DEFERRED 16
-#define MAX_SAVED_NAMES 64
-static struct {
-    struct side *uu, *offered_on;
-    Window owner;
-    uint64_t descriptor_digest, bytes;
-    char label[NAME_MAX + 64];
-    char directory[PATH_MAX];
-    int saved, announced;
-    pid_t pid;
-    int64_t started_ms, used_ms;
-    XSelectionRequestEvent deferred[MAX_DEFERRED];
-    int deferred_count;
-} files;
-static int64_t saved_files_keep_ms = 10 * 60 * 1000;
 static struct wayland_clipboard wayland_clipboard;
 static int native_x11_only;
 static int64_t now_ms(void);
@@ -277,9 +248,6 @@ unavailable:
     return 0;
 }
 
-static void start_download(void);
-static void retire_files(void);
-
 static volatile sig_atomic_t stop_requested;
 
 static void handle_stop(int signal_number)
@@ -310,31 +278,6 @@ static void log_line(const char *format, ...)
     va_end(arguments);
     fputc('\n', stderr);
     fflush(stderr);
-}
-
-/* 从进程环境读取以 NUL 分隔的 KEY=value。 */
-static int environment_value(pid_t pid, const char *key, char *value, size_t size)
-{
-    char path[64], buffer[65536];
-    size_t key_length = strlen(key), length;
-    FILE *file;
-    char *cursor;
-
-    snprintf(path, sizeof(path), "/proc/%d/environ", (int)pid);
-    file = fopen(path, "re");
-    if (file == NULL)
-        return 0;
-    length = fread(buffer, 1, sizeof(buffer) - 1, file);
-    fclose(file);
-    buffer[length] = '\0';
-    for (cursor = buffer; cursor < buffer + length; cursor += strlen(cursor) + 1) {
-        if (strncmp(cursor, key, key_length) == 0 && cursor[key_length] == '=' &&
-            strlen(cursor + key_length + 1) < size) {
-            strcpy(value, cursor + key_length + 1);
-            return 1;
-        }
-    }
-    return 0;
 }
 
 static size_t read_cmdline(pid_t pid, char *buffer, size_t size)
@@ -404,56 +347,6 @@ static int discover_desktop_display(struct side *desktop)
     return found;
 }
 
-/* 找到当前用户的 UU 服务进程（Wine）与 Xwayland 及其 X 凭据。 */
-static int discover(struct side *uu, struct side *desktop)
-{
-    DIR *processes = opendir("/proc");
-    struct dirent *entry;
-    int found_uu = 0, found_desktop = 0;
-
-    if (processes == NULL)
-        return 0;
-    while ((entry = readdir(processes)) != NULL && !(found_uu && found_desktop)) {
-        char cmdline[8192], proc_path[64];
-        struct stat info;
-        pid_t pid = (pid_t)strtol(entry->d_name, NULL, 10);
-        size_t length;
-
-        if (pid <= 0)
-            continue;
-        snprintf(proc_path, sizeof(proc_path), "/proc/%d", (int)pid);
-        if (stat(proc_path, &info) != 0 || info.st_uid != getuid())
-            continue;
-        length = read_cmdline(pid, cmdline, sizeof(cmdline));
-        if (length == 0)
-            continue;
-        /* argv 以 NUL 分隔，strstr() 只会检查 argv[0]；因此逐个参数扫描。
-         * XAUTHORITY 可选：许多私有 Xvfb 依赖默认的 ~/.Xauthority。 */
-        if (!found_uu) {
-            int exe_seen = 0;
-            for (char *argument = cmdline; argument < cmdline + length; argument += strlen(argument) + 1)
-                if (strstr(argument, "\\bin\\GameViewerServer.exe") != NULL) {
-                    exe_seen = 1;
-                    break;
-                }
-            if (exe_seen && environment_value(pid, "DISPLAY", uu->display_name, sizeof(uu->display_name))) {
-                environment_value(pid, "XAUTHORITY", uu->authority, sizeof(uu->authority));
-                environment_value(pid, "WINELOADER", uu->wine_loader, sizeof(uu->wine_loader));
-                environment_value(pid, "WINEPREFIX", uu->wine_prefix, sizeof(uu->wine_prefix));
-                environment_value(pid, "LANG", uu->lang, sizeof(uu->lang));
-                found_uu = 1;
-            }
-        }
-        if (!found_desktop && strcmp(strrchr(cmdline, '/') ? strrchr(cmdline, '/') + 1 : cmdline,
-                                     "Xwayland") == 0) {
-            /* argv：Xwayland :N ... -auth PATH ... */
-            found_desktop = parse_xwayland_cmdline(cmdline, length, desktop);
-        }
-    }
-    closedir(processes);
-    return found_uu && found_desktop && strcmp(uu->display_name, desktop->display_name) != 0;
-}
-
 static int open_side(struct side *side)
 {
     int error_base;
@@ -473,7 +366,6 @@ static int open_side(struct side *side)
     side->incr = XInternAtom(side->display, "INCR", False);
     side->timestamp = XInternAtom(side->display, "TIMESTAMP", False);
     side->transfer = XInternAtom(side->display, "UURB_CLIPBOARD", False);
-    side->wake = XInternAtom(side->display, "UURB_CLIPBOARD_WAKE", False);
     side->window = XCreateSimpleWindow(side->display, DefaultRootWindow(side->display),
                                        -10, -10, 1, 1, 0, 0, 0);
     if (side->window == None) {
@@ -504,36 +396,13 @@ static const struct format *find_format_in(const struct format *formats, int cou
     return NULL;
 }
 
-static int offers_target(struct side *side, Atom target)
-{
-    for (int index = 0; index < side->format_count; index++)
-        if (XInternAtom(side->display, side->formats[index].name, True) == target)
-            return 1;
-    return 0;
-}
-
 static void answer_request(struct side *side, XSelectionRequestEvent *request)
 {
     Display *display = side->display;
     XSelectionEvent reply;
     Atom property = request->property != None ? request->property : request->target;
     char *name;
-    int refuse = 0;
 
-    /* 手机文件的粘贴要等文件保存完成，与 Windows 上一致。 */
-    if (files.offered_on == side && request->selection == side->clipboard &&
-        offers_target(side, request->target)) {
-        if (files.saved) {
-            files.used_ms = now_ms();
-        } else if (files.deferred_count < MAX_DEFERRED) {
-            files.deferred[files.deferred_count++] = *request;
-            if (files.pid <= 0)
-                start_download();
-            return;
-        } else {
-            refuse = 1;
-        }
-    }
     memset(&reply, 0, sizeof(reply));
     reply.type = SelectionNotify;
     reply.requestor = request->requestor;
@@ -541,7 +410,7 @@ static void answer_request(struct side *side, XSelectionRequestEvent *request)
     reply.target = request->target;
     reply.time = request->time;
     reply.property = None;
-    if (!refuse && request->selection == side->clipboard && side->format_count > 0) {
+    if (request->selection == side->clipboard && side->format_count > 0) {
         if (request->target == side->targets) {
             Atom offered[MAX_FORMATS + 4];
             int count = 0;
@@ -615,8 +484,6 @@ static void service_event(struct side *side, XEvent *event)
     } else if (event->type == SelectionClear) {
         clear_formats(side);
         side->holds = 0;
-        if (files.offered_on == side)
-            retire_files();
     }
 }
 
@@ -835,7 +702,7 @@ static struct format copied_files_from_uris(const struct format *uris)
     return result;
 }
 
-/* 由 "copy\nURI\nURI"（或 "cut"）生成 "URI\r\nURI\r\n"，供 Wine 的 CF_HDROP 使用。 */
+/* 由 "copy\nURI\nURI"（或 "cut"）生成 "URI\r\nURI\r\n"。 */
 static struct format uris_from_copied_files(const struct format *files)
 {
     struct format result = {.name = "text/uri-list"};
@@ -908,401 +775,6 @@ static void offer_formats(struct side *side, struct format *formats, int count, 
     XFlush(side->display);
 }
 
-static int remove_entry(const char *path, const struct stat *info, int type, struct FTW *walk)
-{
-    (void)info;
-    (void)walk;
-    return type == FTW_DP ? rmdir(path) : unlink(path);
-}
-
-static void remove_tree(const char *path)
-{
-    nftw(path, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
-}
-
-/* ~/.cache/uurb-clipboard，每次手机复制一个目录。 */
-static int saved_files_root(char *path, size_t size)
-{
-    const char *cache = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
-
-    if (cache != NULL && cache[0] == '/')
-        return snprintf(path, size, "%s/uurb-clipboard", cache) < (int)size;
-    return home != NULL && home[0] == '/' &&
-           snprintf(path, size, "%s/.cache/uurb-clipboard", home) < (int)size;
-}
-
-/* 提示用户正在进行手机文件传输（粘贴会静默等待），中文环境用中文；
- * 双重 fork 不留子进程。 */
-static void notify_files(const char *chinese, const char *english)
-{
-    const char *lang = getenv("LANG");
-    int zh = lang != NULL && strncmp(lang, "zh", 2) == 0;
-    char size[32] = "", body[NAME_MAX + 256];
-    pid_t child;
-
-    if (files.bytes >= 1u << 20)
-        snprintf(size, sizeof(size), zh ? "（%.1f MB）" : " (%.1f MB)", files.bytes / 1048576.0);
-    else if (files.bytes > 0)
-        snprintf(size, sizeof(size), zh ? "（%.0f KB）" : " (%.0f KB)", files.bytes / 1024.0);
-    snprintf(body, sizeof(body), zh ? chinese : english, files.label, size);
-    child = fork();
-    if (child == 0) {
-        if (fork() == 0) {
-            int null = open("/dev/null", O_RDWR);
-
-            dup2(null, 0);
-            dup2(null, 1);
-            dup2(null, 2);
-            closefrom(3);
-            execlp("notify-send", "notify-send", "--transient", "--app-name=UU",
-                   zh ? "UU 剪贴板" : "UU clipboard", body, (char *)NULL);
-        }
-        _exit(0);
-    }
-    if (child > 0)
-        waitpid(child, NULL, 0);
-}
-
-/* 应答等待中的粘贴：给出已保存的文件，或拒绝。 */
-static void answer_deferred(int saved)
-{
-    struct side *desktop = files.offered_on;
-    int count = files.deferred_count;
-
-    files.deferred_count = 0;
-    for (int index = 0; index < count; index++) {
-        XSelectionRequestEvent *request = &files.deferred[index];
-        XSelectionEvent reply = {.type = SelectionNotify, .requestor = request->requestor,
-                                 .selection = request->selection, .target = request->target,
-                                 .time = request->time, .property = None};
-
-        if (saved && desktop != NULL) {
-            answer_request(desktop, request);
-        } else {
-            XSendEvent(request->display, request->requestor, False, NoEventMask, (XEvent *)&reply);
-            XFlush(request->display);
-        }
-    }
-}
-
-/* 为等待的粘贴保存文件：在 UU 的 prefix 中运行与本程序同目录的
- * uu-clipboard-files.exe。 */
-static void start_download(void)
-{
-    struct side *uu = files.uu;
-    char helper[PATH_MAX], windows[PATH_MAX + 4];
-    ssize_t length = readlink("/proc/self/exe", helper, sizeof(helper) - 32);
-    pid_t pid;
-
-    if (length <= 0) {
-        answer_deferred(0);
-        return;
-    }
-    helper[length] = '\0';
-    strcpy(strrchr(helper, '/') + 1, "uu-clipboard-files.exe");
-    /* 过期或失败的保存没有留下目录；供给的路径仍保留。 */
-    mkdir(files.directory, 0700);
-    if (snprintf(windows, sizeof(windows), "Z:%s", files.directory) >= (int)sizeof(windows)) {
-        answer_deferred(0);
-        return;
-    }
-    for (char *cursor = windows; *cursor; cursor++)
-        if (*cursor == '/')
-            *cursor = '\\';
-    pid = fork();
-    if (pid == 0) {
-        const char *loader = uu->wine_loader[0] != '\0' ? uu->wine_loader : "wine";
-        int null = open("/dev/null", O_RDWR);
-
-        dup2(null, 0);
-        dup2(null, 1);
-        dup2(null, 2);
-        closefrom(3);
-        setenv("WINEPREFIX", uu->wine_prefix, 1);
-        setenv("DISPLAY", uu->display_name, 1);
-        if (uu->authority[0] != '\0')
-            setenv("XAUTHORITY", uu->authority, 1);
-        if (uu->lang[0] != '\0')
-            setenv("LANG", uu->lang, 1);
-        setenv("WINEDEBUG", "-all", 1);
-        execlp(loader, loader, helper, windows, MAX_SAVED_FILE_BYTES, (char *)NULL);
-        _exit(127);
-    }
-    if (pid < 0) {
-        answer_deferred(0);
-        return;
-    }
-    files.pid = pid;
-    files.started_ms = now_ms();
-    files.announced = 0;
-    log_line("saving files from uu owner=0x%lx bytes=%" PRIu64 " for a paste", files.owner, files.bytes);
-}
-
-static void stop_download(void)
-{
-    if (files.pid <= 0)
-        return;
-    kill(files.pid, SIGKILL);
-    waitpid(files.pid, NULL, 0);
-    files.pid = 0;
-    files.saved = 0;
-    remove_tree(files.directory);
-    log_line("abandoned saving files from uu owner=0x%lx", files.owner);
-}
-
-/* 桌面不再供给这些文件：拒绝等待的粘贴并停止传输。已保存的文件
- * 保留到过期，供仍在读取的复制使用。 */
-static void retire_files(void)
-{
-    if (files.offered_on == NULL)
-        return;
-    stop_download();
-    answer_deferred(0);
-    files.offered_on = NULL;
-}
-
-/* 辅助程序已退出：应答等待它的粘贴。 */
-static void finish_download(int status)
-{
-    files.pid = 0;
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        log_line("failed saving files from uu owner=0x%lx status=%d", files.owner,
-                 WIFEXITED(status) ? WEXITSTATUS(status) : -1);
-        notify_files("接收 %s%s 失败", "Receiving %s%s failed");
-        remove_tree(files.directory);
-        answer_deferred(0);
-        return;
-    }
-    files.saved = 1;
-    files.used_ms = now_ms();
-    if (files.announced)
-        notify_files("%s%s 已接收", "%s%s received");
-    log_line("saved files from uu owner=0x%lx for %d waiting requests", files.owner, files.deferred_count);
-    answer_deferred(1);
-}
-
-/* 把 `text` 作为文件 URI 路径追加到 `out`，除保留字符外全部转义；
- * 写入不超过 `capacity`（不含结尾 NUL）。 */
-static size_t uri_escape(char *out, size_t capacity, const char *text)
-{
-    size_t used = 0;
-
-    for (const unsigned char *byte = (const unsigned char *)text; *byte; byte++) {
-        if ((*byte >= 'a' && *byte <= 'z') || (*byte >= 'A' && *byte <= 'Z') ||
-            (*byte >= '0' && *byte <= '9') || strchr("-._~/", *byte) != NULL) {
-            if (used + 1 >= capacity)
-                break;
-            out[used++] = (char)*byte;
-        } else {
-            if (used + 3 >= capacity)
-                break;
-            used += (size_t)sprintf(out + used, "%%%02X", *byte);
-        }
-    }
-    out[used] = '\0';
-    return used;
-}
-
-/* 解析 FILEGROUPDESCRIPTORW 的顶层名字（每个 592 字节 FILEDESCRIPTORW
- * 中偏移 72 的 UTF-16 名字）为 UTF-8；名字不合法时返回 -1。累加声明的
- * 文件大小（FD_FILESIZE，高/低 32 位在偏移 64 和 68）。 */
-static int descriptor_names(const unsigned char *data, size_t size, char names[][NAME_MAX + 1], int max,
-                            uint64_t *bytes)
-{
-    uint32_t items;
-    int count = 0;
-
-    *bytes = 0;
-    if (size < 4)
-        return -1;
-    memcpy(&items, data, 4);
-    if (items == 0 || (size - 4) / 592 < items)
-        return -1;
-    for (uint32_t item = 0; item < items; item++) {
-        const unsigned char *descriptor = data + 4 + (size_t)item * 592;
-        const unsigned char *name = descriptor + 72;
-        char text[NAME_MAX + 1];
-        size_t used = 0;
-        uint32_t flags, high, low;
-        int known = 0;
-
-        memcpy(&flags, descriptor, 4);
-        memcpy(&high, descriptor + 64, 4);
-        memcpy(&low, descriptor + 68, 4);
-        if (flags & 0x40)
-            *bytes += (uint64_t)high << 32 | low;
-        for (int unit = 0; unit < 260; unit++) {
-            uint32_t code = name[unit * 2] | (uint32_t)name[unit * 2 + 1] << 8;
-
-            if (code == 0 || code == '\\' || code == '/')
-                break;
-            if (code >= 0xd800 && code < 0xdc00 && unit + 1 < 260) {
-                uint32_t low_unit = name[unit * 2 + 2] | (uint32_t)name[unit * 2 + 3] << 8;
-
-                if (low_unit < 0xdc00 || low_unit >= 0xe000)
-                    return -1;
-                code = 0x10000 + ((code - 0xd800) << 10) + (low_unit - 0xdc00);
-                unit++;
-            } else if (code >= 0xd800 && code < 0xe000) {
-                return -1;
-            }
-            /* strchr 接受 char，非 ASCII 码点的低字节可能误匹配标点或结尾 NUL
-             * （如 U+4E00、U+013C）；只有 ASCII 名字会含这些 Windows 非法字符，
-             * Unicode 码点可安全编码。 */
-            if (code < 0x20 || (code < 0x80 && strchr("<>:\"|?*", (int)code) != NULL) ||
-                used + 4 > NAME_MAX)
-                return -1;
-            if (code < 0x80) {
-                text[used++] = (char)code;
-            } else if (code < 0x800) {
-                text[used++] = (char)(0xc0 | code >> 6);
-                text[used++] = (char)(0x80 | (code & 0x3f));
-            } else if (code < 0x10000) {
-                text[used++] = (char)(0xe0 | code >> 12);
-                text[used++] = (char)(0x80 | (code >> 6 & 0x3f));
-                text[used++] = (char)(0x80 | (code & 0x3f));
-            } else {
-                text[used++] = (char)(0xf0 | code >> 18);
-                text[used++] = (char)(0x80 | (code >> 12 & 0x3f));
-                text[used++] = (char)(0x80 | (code >> 6 & 0x3f));
-                text[used++] = (char)(0x80 | (code & 0x3f));
-            }
-        }
-        text[used] = '\0';
-        /* Windows 会去掉结尾的点和空格，所以 "..." 会变成 ".."。 */
-        if (used == 0 || text[used - 1] == '.' || text[used - 1] == ' ')
-            return -1;
-        for (int index = 0; index < count; index++)
-            known |= strcmp(names[index], text) == 0;
-        if (known)
-            continue;
-        if (count == max)
-            return -1;
-        strcpy(names[count++], text);
-    }
-    return count;
-}
-
-/* UU 提供手机文件：把未来路径以 GNOME 文件列表和 URI 供给桌面；
- * 粘贴请求到来前不传输。 */
-static void offer_phone_files(struct side *uu, Window owner, Time when)
-{
-    static char names[MAX_SAVED_NAMES][NAME_MAX + 1];
-    struct side *desktop = uu->other;
-    struct format formats[MAX_FORMATS] = {{.name = "x-special/gnome-copied-files"}, {.name = "text/uri-list"}};
-    unsigned char *descriptor;
-    char root[PATH_MAX], sizes[256];
-    size_t size, capacity = 5;
-    uint64_t digest = 0, bytes = 0;
-    int count = -1;
-
-    descriptor = fetch_target(uu, when, XInternAtom(uu->display, "FileGroupDescriptorW", False), &size);
-    if (descriptor != NULL) {
-        struct format whole = {.data = descriptor, .size = size};
-
-        digest = formats_digest(&whole, 1);
-        count = descriptor_names(descriptor, size, names, MAX_SAVED_NAMES, &bytes);
-        free(descriptor);
-    }
-    /* 再次复制相同文件不应重启耗时的传输。 */
-    if (files.offered_on != NULL && digest != 0 && digest == files.descriptor_digest) {
-        log_line("same files copied again on uu owner=0x%lx", owner);
-        return;
-    }
-    retire_files();
-    if (uu->pending || uu->other->pending) {
-        log_line("superseded files on uu owner=0x%lx", owner);
-        return;
-    }
-    if (count <= 0 || uu->wine_prefix[0] == '\0' || !saved_files_root(root, sizeof(root))) {
-        log_line("unsupported files on uu owner=0x%lx", owner);
-        return;
-    }
-    if (files.directory[0] != '\0')
-        remove_tree(files.directory);
-    mkdir(root, 0700);
-    if (snprintf(files.directory, sizeof(files.directory), "%s/files-XXXXXX", root) >=
-            (int)sizeof(files.directory) || mkdtemp(files.directory) == NULL) {
-        files.directory[0] = '\0';
-        log_line("unsupported files on uu owner=0x%lx (no directory)", owner);
-        return;
-    }
-    for (int index = 0; index < count; index++)
-        capacity += 3 * (strlen(files.directory) + 1 + strlen(names[index])) + 16;
-    for (int index = 0; index < 2; index++) {
-        formats[index].data = malloc(capacity);
-        if (formats[index].data == NULL) {
-            free(formats[0].data);
-            free(formats[1].data);
-            log_line("out of memory offering %d phone files", count);
-            return;
-        }
-    }
-    memcpy(formats[0].data, "copy", 4);
-    formats[0].size = 4;
-    for (int index = 0; index < count; index++) {
-        char path[PATH_MAX * 2], uri[PATH_MAX * 6];
-        size_t length;
-
-        snprintf(path, sizeof(path), "%s/%s", files.directory, names[index]);
-        memcpy(uri, "file://", 7);
-        length = 7 + uri_escape(uri + 7, sizeof(uri) - 7, path);
-        formats[0].data[formats[0].size++] = '\n';
-        memcpy(formats[0].data + formats[0].size, uri, length);
-        formats[0].size += length;
-        memcpy(formats[1].data + formats[1].size, uri, length);
-        memcpy(formats[1].data + formats[1].size + length, "\r\n", 2);
-        formats[1].size += length + 2;
-    }
-    files.uu = uu;
-    files.owner = owner;
-    files.descriptor_digest = digest;
-    files.bytes = bytes;
-    files.saved = 0;
-    if (count == 1)
-        snprintf(files.label, sizeof(files.label), "%s", names[0]);
-    else
-        snprintf(files.label, sizeof(files.label), "%s (+%d)", names[0], count - 1);
-    digest = formats_digest(formats, 2);
-    describe_formats(formats, 2, sizes, sizeof(sizes));
-    uu->holds = digest;
-    offer_formats(desktop, formats, 2, digest);
-    files.offered_on = desktop;
-    log_line("offered uu->desktop owner=0x%lx files=%d bytes=%" PRIu64 " digest=%08" PRIx32 "%s", owner,
-             count, bytes, (uint32_t)digest, sizes);
-}
-
-/* 定时任务：提示慢速传输，并清理闲置的已保存文件。 */
-static void tend_files(void)
-{
-    int64_t now = now_ms();
-    int status;
-
-    if (files.pid > 0) {
-        pid_t waited = waitpid(files.pid, &status, WNOHANG);
-
-        if (waited == files.pid)
-            finish_download(status);
-        else if (waited < 0 && errno == ECHILD) {
-            /* 已被别处回收：清空 pid，让后续粘贴能重新启动辅助程序，
-             * 而不是一直等待。 */
-            files.pid = 0;
-            answer_deferred(0);
-        }
-    }
-    if (files.pid > 0 && !files.announced && now - files.started_ms >= 1000) {
-        files.announced = 1;
-        notify_files("正在接收 %s%s……", "Receiving %s%s...");
-    }
-    if (files.saved && now - files.used_ms >= saved_files_keep_ms) {
-        files.saved = 0;
-        remove_tree(files.directory);
-        if (files.offered_on == NULL)
-            files.directory[0] = '\0';
-        log_line("removed unused saved files from uu owner=0x%lx", files.owner);
-    }
-}
-
 static int wayland_target_names(char names[][48], int maximum);
 static const char *wayland_mime_for_target(const char *target);
 static unsigned char *receive_wayland_data(struct side *source, const char *target,
@@ -1358,7 +830,7 @@ static void copy_change(struct side *source)
         if (derived.data != NULL)
             formats[count++] = derived;
     }
-    /* 桌面图标只提供 GNOME 列表；Wine 的 CF_HDROP 需要 URI。 */
+    /* 桌面图标只提供 GNOME 列表；补充 UTF-8 URI 列表。 */
     if (count < MAX_FORMATS && find_format_in(formats, count, "x-special/gnome-copied-files") &&
         !find_format_in(formats, count, "text/uri-list")) {
         struct format derived = uris_from_copied_files(
@@ -1372,18 +844,9 @@ static void copy_change(struct side *source)
     }
     if (count == 0) {
         source->holds = 0;
-        for (int index = 0; index < available; index++) {
-            if (source->wine_prefix[0] != '\0' && strcmp(names[index], "FileGroupDescriptorW") == 0) {
-                offer_phone_files(source, owner, when);
-                return;
-            }
-        }
-        retire_files();
         log_line("unsupported on %s owner=0x%lx targets=%d", source->label, owner, available);
         return;
     }
-    /* 更新的复制会取代供给桌面的手机文件。 */
-    retire_files();
     digest = formats_digest(formats, count);
     source->holds = digest;
     describe_formats(formats, count, sizes, sizeof(sizes));
@@ -1515,17 +978,7 @@ static unsigned char *receive_wayland_data(struct side *source, const char *targ
     return NULL;
 }
 
-/* 唤醒 UU display 上的所有 Wine 线程，让挂起的 X 请求发出去。 */
-static void wake_wine(struct side *uu)
-{
-    long nothing = 0;
-
-    XChangeProperty(uu->display, DefaultRootWindow(uu->display), uu->wake, XA_CARDINAL, 32,
-                    PropModeAppend, (unsigned char *)&nothing, 0);
-    XFlush(uu->display);
-}
-
-/* 应答延迟粘贴时 requestor 可能已消失，Xlib 默认处理会因 BadWindow
+/* 应答请求时 requestor 可能已消失，Xlib 默认处理会因 BadWindow
  * 退出；只有连接断开（I/O 错误处理）才应结束本 worker。 */
 static int log_x_error(Display *display, XErrorEvent *error)
 {
@@ -1538,16 +991,10 @@ static int log_x_error(Display *display, XErrorEvent *error)
 static int run_bridge(const char *uu_display, const char *desktop_display)
 {
     struct side uu = {.label = "uu"}, desktop = {.label = "desktop"};
-    int64_t next_wake = 0;
-    char root[PATH_MAX];
 
     if (uu_display != NULL && uu_display[0] != '\0') {
-        const char *loader = getenv("WINELOADER"), *prefix = getenv("WINEPREFIX");
-
         snprintf(uu.display_name, sizeof(uu.display_name), "%s", uu_display);
         snprintf(desktop.display_name, sizeof(desktop.display_name), "%s", desktop_display);
-        snprintf(uu.wine_loader, sizeof(uu.wine_loader), "%s", loader != NULL ? loader : "");
-        snprintf(uu.wine_prefix, sizeof(uu.wine_prefix), "%s", prefix != NULL ? prefix : "");
     } else if (native_x11_only) {
         const char *configured = getenv("DISPLAY");
 
@@ -1559,7 +1006,8 @@ static int run_bridge(const char *uu_display, const char *desktop_display)
         }
         snprintf(uu.display_name, sizeof(uu.display_name), "%s", desktop.display_name);
         snprintf(uu.authority, sizeof(uu.authority), "%s", desktop.authority);
-    } else if (!discover(&uu, &desktop)) {
+    } else {
+        log_line("bridge requires --auto, --native-x11 or two explicit displays");
         return 3;
     }
     uu.other = &desktop;
@@ -1576,30 +1024,10 @@ static int run_bridge(const char *uu_display, const char *desktop_display)
         log_line("native Wayland clipboard unavailable; using Xwayland only");
     if (native_x11_only && !wayland_clipboard.ready)
         return 6;
-    if (!native_x11_only && saved_files_root(root, sizeof(root)))
-        remove_tree(root);
-    {
-        const char *keep = getenv("UURB_CLIPBOARD_KEEP_SECONDS");
-
-        if (keep != NULL) {
-            long long seconds = atoll(keep);
-            /* 先限幅再相乘：过大或负的值会让 int64 溢出，导致文件永不过期
-             * 或立刻过期。 */
-            if (seconds < 1) seconds = 1;
-            if (seconds > 30 * 24 * 3600LL) seconds = 30 * 24 * 3600LL;
-            saved_files_keep_ms = seconds * 1000;
-        }
-    }
     while (!stop_requested) {
         struct side *newest;
         XEvent event;
-        int64_t now = now_ms();
 
-        if (now >= next_wake) {
-            if (!native_x11_only)
-                wake_wine(&uu);
-            next_wake = now + WINE_WAKE_MS;
-        }
         while (XPending(uu.display)) {
             XNextEvent(uu.display, &event);
             service_event(&uu, &event);
@@ -1611,7 +1039,6 @@ static int run_bridge(const char *uu_display, const char *desktop_display)
         if (wayland_clipboard.ready && (wayland_clipboard.failed ||
             wl_display_dispatch_pending(wayland_clipboard.display) < 0))
             return 6;
-        tend_files();
         newest = uu.pending && (!desktop.pending || uu.pending_ms >= desktop.pending_ms) ? &uu
                  : desktop.pending ? &desktop : NULL;
         if (newest != NULL) {
@@ -1621,8 +1048,7 @@ static int run_bridge(const char *uu_display, const char *desktop_display)
         /* roundtrip 可能已排队 poll 看不到的事件。 */
         if (XEventsQueued(uu.display, QueuedAlready) || XEventsQueued(desktop.display, QueuedAlready))
             continue;
-        now = now_ms();
-        if (poll_sides(&uu, -1, next_wake > now ? (int)(next_wake - now) : 0) < 0)
+        if (poll_sides(&uu, -1, 250) < 0)
             return 5;
     }
     return 0;
@@ -1644,7 +1070,7 @@ int main(int argc, char **argv)
         native_x11_only = 1;
         if (argc == 2 || argv[2][0] == '\0')
             auto_display = 1;
-    } else if (argc != 1 && argc != 3) {
+    } else if (argc != 3) {
         return 2;
     }
     memset(&action, 0, sizeof(action));
