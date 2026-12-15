@@ -2,7 +2,7 @@
 
 pkgname=uuyc-kde
 pkgver=4.50.0.7156
-pkgrel=4
+pkgrel=5
 pkgdesc='网易 UU 远程 Linux 客户端（KDE Wayland 兼容修复）'
 arch=('x86_64')
 url='https://github.com/springtwr/uuyc-kde'

@@ -215,6 +215,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(worker.objects, {})
         worker.bus.unregister_object.assert_called_once_with(9)
         worker.bus.emit_signal.assert_called_once_with(':1.client', '/session', bridge.RD + '.Session', 'Closed', None)
+        worker.schedule_reauth.assert_not_called()
 
     def test_foreign_session_cannot_be_linked_to_capture(self):
         worker = bridge.Bridge.__new__(bridge.Bridge)
@@ -222,6 +223,17 @@ class BridgeTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             worker.call(dict(interface=bridge.SC, path='/cast'), ':1.client', 'CreateSession',
                         ({'remote-desktop-session-id': 'abc'},))
+
+    def test_session_start_authorizes_portal_lazily(self):
+        worker = bridge.Bridge.__new__(bridge.Bridge)
+        worker.portal = Mock()
+        worker.objects = {}
+        worker.bus = Mock()
+        item = dict(path='/session', interface=bridge.RD + '.Session', owner=':1.client',
+                    session_id='abc', registration=1, started=False, keys=set(), buttons=set())
+        worker.call(item, ':1.client', 'Start', ())
+        worker.portal.start.assert_called_once_with()
+        self.assertTrue(item['started'])
 
     def test_display_state_is_cached_and_invalidated_by_serial(self):
         worker = bridge.Bridge.__new__(bridge.Bridge)
@@ -303,7 +315,7 @@ class BridgeTests(unittest.TestCase):
         event.unpack.return_value = (bridge.PORTAL, ':1.old', ':1.new')
         worker.owner_changed(None, None, None, None, None, event)
         worker.portal.reset_after_portal_restart.assert_called_once_with()
-        worker.revoked.assert_called_once_with()
+        worker.revoked.assert_called_once_with(reauth=True)
 
     def test_bridge_close_is_idempotent(self):
         worker = bridge.Bridge.__new__(bridge.Bridge)

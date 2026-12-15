@@ -795,7 +795,7 @@ class Bridge:
             if not self.stopping:
                 log('portal_owner_changed', old=old, new=new)
                 self.portal.reset_after_portal_restart()
-                self.revoked()
+                self.revoked(reauth=True)
             return
         if not new:
             self.allowed.pop(name, None)
@@ -804,15 +804,17 @@ class Bridge:
                 if item.get('owner') == name and item['path'] in self.objects:
                     self.stop(item)
 
-    def revoked(self):
+    def revoked(self, reauth=False):
         log('portal_revoked')
         for item in list(self.objects.values()):
             if item.get('owner') and item['path'] in self.objects:
                 self.stop(item)
-        # 插拔显示器或改模式会关闭 Portal 会话。若不重新获取，桥接会继续
-        # 公布永远无法启动的取屏流，控制端看到的是冻结或缺失的画面，
-        # 只能手动重启服务。
-        self.schedule_reauth()
+        # 插拔显示器或改模式会关闭 Portal 会话。不要在这里主动重新授权：
+        # 下一次控制端真正调用 Session.Start 时 Portal.start() 会按需恢复；
+        # 否则断开远控（UU 恢复原分辨率）后会在没有远控连接时创建新的
+        # RemoteDesktop Portal 会话，从而弹出 KDE 远程控制权限通知。
+        if reauth:
+            self.schedule_reauth()
 
     def schedule_reauth(self):
         """在布局变化或外部撤销后重新获取 Portal 会话。
