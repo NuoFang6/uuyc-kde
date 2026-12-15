@@ -51,13 +51,16 @@ sudo pacman -R uuyc-kde
 | 分数缩放下的指针偏移 | 125% 缩放时鼠标落点系统性偏右下 | `NotifyPointerMotionAbsolute` 转发前按显示器缩放折算到合成器逻辑坐标 |
 | 输出查询超时判死 | 插拔显示器或改分辨率后远控永久失效 | `kscreen-doctor` 超时改为退避重试，而非直接判定无显示器 |
 | 会话撤销后无法恢复 | `Could not register app ID: Connection already associated with an application ID` | Portal `Register` 只做一次；会话被撤销后异步重新授权（指数退避，最多 5 次） |
+| 布局变化导致手机端断连 | 修改分辨率/缩放/旋转后远控断开，需要在手机端手动重连 | 保留 Mutter 会话与 Portal 授权，按 `MonitorsChanged` 更新流几何，不再发送 `Closed` |
+| 分数缩放后无法取屏 | 1600×900 + 150% 时提示 `-1: native capture target is unavailable` | 使用 physical layout-mode 上报物理流尺寸，避免逻辑尺寸乘回缩放产生 1 像素取整偏差 |
 
 ## 实现原理与能力边界
 
 - 网易 UU 远程官方 Linux 版通过 GNOME Mutter 的私有 D-Bus 接口（`RemoteDesktop`、`ScreenCast`、`DisplayConfig`）支持 Wayland；当前包内的 UU GUI 仍通过 XWayland 运行（官方 Qt 包未带 Wayland 平台插件）。
 - 本兼容包在 KDE Wayland 上冒充这些 Mutter 接口，将其转换为 `xdg-desktop-portal` 的 `RemoteDesktop` / `ScreenCast` 与 PipeWire 取屏；剪贴板桥使用 KWin 的 `ext-data-control-v1` 与 XWayland 剪贴板互通。
-- 已验证：取屏与键鼠输入、分数缩放输入换算、远程修改被控端分辨率与显示缩放、剪贴板文本/图片/文件列表双向互通、锁屏状态下远程查看并解锁。修改分辨率/缩放会触发 Portal 会话撤销，手机端需要手动重连。
-- 未验证或暂不支持：镜像/跨屏、增删显示器、修改主屏等复杂多屏布局配置（`ApplyMonitorsConfig` 返回 `NotSupported`）、GNOME Shell 拖拽扩展对应的拖拽会话能力、登录界面及未登录远控；其他桌面环境或 KDE/UU 版本不保证兼容。Android/HarmonyOS 客户端“跟随被控端”入口在部分版本可能提示需要更新被控端；可清除手机端 UU 应用数据恢复默认分辨率偏好。
+- 已验证：取屏与键鼠输入、分数缩放输入换算、远程修改被控端分辨率与显示缩放、剪贴板文本/图片/文件列表双向互通、锁屏状态下远程查看并解锁。修改分辨率/缩放/布局触发 `MonitorsChanged` 后会保留会话并自动恢复画面与输入，不需要在手机端手动重连。
+- 未验证或暂不支持：镜像/跨屏、增删显示器、修改主屏等复杂多屏布局配置（`ApplyMonitorsConfig` 返回 `NotSupported`）、GNOME Shell 拖拽扩展对应的拖拽会话能力、登录界面及未登录远控；其他桌面环境或 KDE/UU 版本不保证兼容。
+- 已知限制：在当前 Linux 端，通过 Android 客户端修改被控端分辨率后，可能无法再切回 1920×1080（实测复现）。该问题属于当前 Linux 端问题，不是手机端问题，清除手机端 UU 应用数据也无法恢复；Android/HarmonyOS 客户端“跟随被控端”入口在部分版本还可能提示需要更新被控端。
 
 ## 致谢
 

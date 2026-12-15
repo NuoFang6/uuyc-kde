@@ -211,8 +211,12 @@ def display_state(layout):
         # Portal 与 Mutter 都使用合成器的逻辑坐标。
         logical.append((monitor['logical_x'], monitor['logical_y'], float(monitor['scale']),
                         monitor['transform'], monitor['primary'], [identity], {}))
+    # 使用 physical layout-mode（2）：UU 只在 layout-mode=1 时把流参数尺寸乘以
+    # 逻辑显示器缩放来推导物理取屏尺寸，分数缩放（如 1600x900@150%）下整数
+    # 逻辑尺寸乘回缩放会产生 1 像素偏差，导致 native capture target 失效。
+    # physical 模式下 UU 直接使用物理像素参数，避免任何取整偏差。
     return GLib.Variant(STATE_SIGNATURE, (layout['serial'], monitors, logical,
-                        {'layout-mode': GLib.Variant('u', 1),
+                        {'layout-mode': GLib.Variant('u', 2),
                          'supports-changing-layout-mode': GLib.Variant('b', True)}))
 
 
@@ -389,10 +393,12 @@ class Portal:
         self.session = None
         self.streams = []
 
-    def stream(self, monitor):
+    def stream(self, monitor, portal_position=None):
         self.start()
+        position = (tuple(portal_position) if portal_position is not None
+                    else (monitor['logical_x'], monitor['logical_y']))
         matches = [(node, props) for node, props in self.streams
-                   if tuple(props.get('position', ())) == (monitor['logical_x'], monitor['logical_y'])]
+                   if tuple(props.get('position', ())) == position]
         if len(matches) != 1:
             raise RuntimeError('Requested monitor was not selected in the KDE sharing dialog')
         return matches[0]
@@ -691,7 +697,10 @@ class Bridge:
                 if session['interface'] == SC + '.Stream':
                     streams = [session]
                 for stream in streams:
-                    node, _ = self.portal.stream(stream['monitor'])
+                    node, properties = self.portal.stream(stream['monitor'], stream.get('portal_position'))
+                    position = properties.get('position')
+                    if position is not None:
+                        stream['portal_position'] = tuple(position)
                     stream['started'] = True
                     GLib.idle_add(self.announce, stream['path'], node)
             return None
@@ -718,13 +727,14 @@ class Bridge:
             stream = self.objects.get(args[0])
             if not stream or stream.get('owner') != item['owner'] or not stream.get('started'):
                 raise ValueError('Unknown or inactive capture stream')
-            node, _ = self.portal.stream(stream['monitor'])
+            monitor = stream['monitor']
+            node, _ = self.portal.stream(monitor, stream.get('portal_position'))
             # UU 以它收到的物理缓冲尺寸定位流，而 Mutter 与 KDE 的 Portal
             # 用合成器逻辑坐标接收绝对指针位置。不做换算的话，小数缩放下
             # 指针会向右下偏移 scale 倍；旋转 90/270 度时先交换物理轴。
-            scale = float(stream['monitor']['scale'])
+            scale = float(monitor['scale'])
             x, y = args[1], args[2]
-            if stream['monitor'].get('transform') in (1, 3):
+            if monitor.get('transform') in (1, 3):
                 x, y = y, x
             if scale != 1.0:
                 x, y = x / scale, y / scale
@@ -764,8 +774,9 @@ class Bridge:
             width, height = m['width'], m['height']
             if m['transform'] in (1, 3):
                 width, height = height, width
+            # physical layout-mode 下直接上报物理缓冲尺寸，避免分数缩放取整偏差。
             return GLib.Variant('a{sv}', {'position': GLib.Variant('(ii)', (m['logical_x'], m['logical_y'])),
-                'size': GLib.Variant('(ii)', (round(width / m['scale']), round(height / m['scale']))),
+                'size': GLib.Variant('(ii)', (width, height)),
                 'output-name': GLib.Variant('s', m['connector'])})
         return None
 
@@ -788,6 +799,8 @@ class Bridge:
             self.bus.emit_signal(item['owner'], path, item['interface'], 'Closed', None)
         self.bus.unregister_object(item['registration'])
         self.objects.pop(path, None)
+        if not any(entry['interface'].endswith('.Session') for entry in self.objects.values()):
+            self.portal.close()
 
     def owner_changed(self, *args):
         name, old, new = args[5].unpack()
@@ -884,12 +897,21 @@ class Bridge:
             return False
         try:
             if layout['serial'] != self.layout['serial']:
-                self.revoked()
-                self.portal.close()
+                # 布局变化时保留 UU 的 Mutter 会话与 Portal 授权，只更新几何并通知
+                # MonitorsChanged。UU 会据此更新流尺寸，KWin 的 PipeWire 流原地
+                # 调整分辨率；若像以前一样发出 Closed，UU 会使整个远控会话失效。
                 self.layout = layout
                 self.display_cache = None
+                monitors = {monitor['connector']: monitor for monitor in layout['monitors']}
+                for item in self.objects.values():
+                    monitor = item.get('monitor')
+                    if isinstance(monitor, dict):
+                        current = monitors.get(monitor.get('connector'))
+                        if current is not None:
+                            item['monitor'] = current
                 self.bus.emit_signal(None, '/org/gnome/Mutter/DisplayConfig', DC, 'MonitorsChanged', None)
-                log('display_layout_changed')
+                log('display_layout_changed', outputs=len(layout['monitors']),
+                    portal_active=bool(self.portal.session and self.portal.streams))
             self.last_layout_error = None
         except Exception as exc:
             self.report_layout_error(str(exc))

@@ -101,7 +101,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(physical[0][1][0][1:3], (1920, 1080))
         self.assertEqual(physical[0][1][0][5], [1.0, 1.25, 1.5, 1.75, 2.0])
         self.assertEqual(logical[0][:3], (100, 20, 1.25))
-        self.assertEqual(properties['layout-mode'], 1)
+        self.assertEqual(properties['layout-mode'], 2)
         self.assertTrue(properties['supports-changing-layout-mode'])
 
     def test_native_layout_retains_165_hz_and_rotated_outputs(self):
@@ -168,6 +168,7 @@ class BridgeTests(unittest.TestCase):
             portal.stream(monitor())
         portal.streams = [(43, dict(position=(100, 20), size=(1536, 864)))]
         self.assertEqual(portal.stream(monitor())[0], 43)
+        self.assertEqual(portal.stream(dict(monitor(), logical_x=0, logical_y=0), (100, 20))[0], 43)
 
     def test_input_requires_an_active_portal_grant(self):
         portal = bridge.Portal(Mock(), Path('/unused'), Mock())
@@ -234,6 +235,65 @@ class BridgeTests(unittest.TestCase):
         worker.call(item, ':1.client', 'Start', ())
         worker.portal.start.assert_called_once_with()
         self.assertTrue(item['started'])
+
+    def test_layout_change_keeps_sessions_and_updates_stream_geometry(self):
+        old = monitor()
+        new = dict(monitor(), mode='2', width=1600, height=900, scale=1.0,
+                   logical_x=0, logical_y=0, transform=0)
+        worker = bridge.Bridge.__new__(bridge.Bridge)
+        worker.layout = dict(serial=7, monitors=[old])
+        worker.display_cache = (7, object())
+        worker.layout_query_lock = threading.Lock()
+        worker.layout_query_pending = True
+        worker.stopping = False
+        worker.last_layout_error = None
+        worker.portal = Mock()
+        worker.portal.session = '/portal/session'
+        worker.portal.streams = [(42, dict(position=(100, 20)))]
+        worker.bus = Mock()
+        worker.objects = {
+            '/rd': dict(path='/rd', interface=bridge.RD + '.Session', owner=':1.client',
+                        session_id='abc', registration=1, started=True, keys=set(), buttons=set()),
+            '/sc': dict(path='/sc', interface=bridge.SC + '.Session', owner=':1.client',
+                        parent='abc', registration=2, started=True),
+            '/stream': dict(path='/stream', interface=bridge.SC + '.Stream', owner=':1.client',
+                            monitor=old, parent='/sc', registration=3, started=True,
+                            portal_position=(100, 20)),
+        }
+        with patch.object(bridge, 'log'):
+            worker._apply_layout(dict(serial=8, monitors=[new]), None)
+        self.assertEqual(worker.layout['serial'], 8)
+        self.assertEqual(worker.objects['/stream']['monitor']['width'], 1600)
+        self.assertEqual(worker.objects['/stream']['monitor']['height'], 900)
+        self.assertEqual(worker.objects['/stream']['monitor']['scale'], 1.0)
+        self.assertEqual(worker.objects['/stream']['portal_position'], (100, 20))
+        parameters = worker.property(None, None, '/stream', bridge.SC + '.Stream', 'Parameters').unpack()
+        self.assertEqual(parameters['size'], (1600, 900))
+        worker.portal.close.assert_not_called()
+        worker.bus.emit_signal.assert_called_once_with(None, '/org/gnome/Mutter/DisplayConfig',
+                                                       bridge.DC, 'MonitorsChanged', None)
+
+    def test_absolute_pointer_uses_live_geometry_and_saved_portal_position(self):
+        worker = bridge.Bridge.__new__(bridge.Bridge)
+        worker.portal = Mock()
+        worker.portal.stream.return_value = (42, {})
+        rotated = dict(monitor(), scale=2.0, transform=1, logical_x=0, logical_y=0)
+        worker.objects = {'/stream': dict(owner=':1.client', started=True, monitor=rotated,
+                                          portal_position=(100, 20))}
+        worker.input(dict(owner=':1.client'), 'NotifyPointerMotionAbsolute', ('/stream', 100., 200.))
+        worker.portal.stream.assert_called_once_with(rotated, (100, 20))
+        worker.portal.notify.assert_called_with('NotifyPointerMotionAbsolute', 'udd', (42, 100., 50.))
+
+    def test_stopping_last_remote_session_releases_portal(self):
+        worker = bridge.Bridge.__new__(bridge.Bridge)
+        worker.bus = Mock()
+        worker.portal = Mock()
+        item = dict(path='/session', interface=bridge.RD + '.Session', owner=':1.client',
+                    session_id='abc', registration=9, keys=set(), buttons=set())
+        worker.objects = {'/session': item}
+        worker.stop(item)
+        worker.portal.close.assert_called_once_with()
+        self.assertEqual(worker.objects, {})
 
     def test_display_state_is_cached_and_invalidated_by_serial(self):
         worker = bridge.Bridge.__new__(bridge.Bridge)
@@ -441,6 +501,15 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(modes[0][5], [1.0, 1.25, 1.5, 1.75, 2.0])
         self.assertEqual(modes[1][5], [1.0, 1.25, 1.5])
 
+    def test_fractional_scale_geometry_uses_physical_parameters(self):
+        fractional = dict(monitor(), mode='8', width=1600, height=900, scale=1.5)
+        state = bridge.display_state(dict(serial=7, monitors=[fractional]))
+        self.assertEqual(state.unpack()[3]['layout-mode'], 2)
+        worker = bridge.Bridge.__new__(bridge.Bridge)
+        worker.objects = {'/stream': dict(interface=bridge.SC + '.Stream', monitor=fractional)}
+        parameters = worker.property(None, None, '/stream', bridge.SC + '.Stream', 'Parameters').unpack()
+        self.assertEqual(parameters['size'], (1600, 900))
+
     def test_display_state_keeps_current_scale_selectable(self):
         multi = dict(monitor(), scale=2.5, modes=[
             dict(id='1', width=960, height=480, refresh=60.0, preferred=True)])
@@ -456,10 +525,10 @@ class BridgeTests(unittest.TestCase):
         worker.portal.stream.return_value = (42, {})
         worker.input(dict(owner=':1.client'), 'NotifyPointerMotionAbsolute', ('/stream', 100., 200.))
         worker.portal.notify.assert_called_with('NotifyPointerMotionAbsolute', 'udd', (42, 160., 80.))
-        # Parameters 同样交换宽高并折算逻辑尺寸。
+        # physical 布局模式下 Parameters 直接交换旋转移出的物理缓冲宽高。
         worker.objects['/stream']['interface'] = bridge.SC + '.Stream'
         parameters = worker.property(None, None, '/stream', bridge.SC + '.Stream', 'Parameters').unpack()
-        self.assertEqual(parameters['size'], (864, 1536))
+        self.assertEqual(parameters['size'], (1080, 1920))
 
     def test_mixed_dpi_multi_monitor_layout_is_stable(self):
         outputs = [
@@ -530,7 +599,7 @@ def private_contract():
                       ('eDP-1', {'cursor-mode': bridge.GLib.Variant('u', 2)}))[0]
         parameters = call(bridge.SC, stream, 'org.freedesktop.DBus.Properties', 'Get', '(ss)',
                           (bridge.SC + '.Stream', 'Parameters'))[0]
-        check(parameters['size'] == (1536, 864), 'stream parameters size')
+        check(parameters['size'] == (1920, 1080), 'stream parameters size')
         nodes = []
         client.signal_subscribe(bridge.SC, bridge.SC + '.Stream', 'PipeWireStreamAdded', stream,
             None, bridge.Gio.DBusSignalFlags.NONE, lambda *args: nodes.append(args[5].unpack()[0]))
@@ -550,6 +619,34 @@ def private_contract():
         call(bridge.RD, rd, bridge.RD + '.Session', 'NotifyPointerMotionAbsolute', '(sdd)',
              (stream, 100., 200.))
         # 物理缓冲坐标按 1.25 的输出缩放折算。
+        service.portal.notify.assert_called_with('NotifyPointerMotionAbsolute', 'udd', (42, 80., 160.))
+        closed = []
+        changed = []
+        client.signal_subscribe(None, bridge.RD + '.Session', 'Closed', rd, None,
+                                bridge.Gio.DBusSignalFlags.NONE, lambda *args: closed.append(args))
+        client.signal_subscribe(None, bridge.DC, 'MonitorsChanged',
+                                '/org/gnome/Mutter/DisplayConfig', None,
+                                bridge.Gio.DBusSignalFlags.NONE, lambda *args: changed.append(args))
+        new_layout = dict(serial=8, monitors=[dict(monitor(), mode='2', width=1600, height=900,
+                                                   scale=1.25, transform=1,
+                                                   logical_x=0, logical_y=0)])
+        layout_request = [(100, 20, 1.25, 0, True, [('eDP-1', '1', {})])]
+        with patch.object(bridge, 'apply_kscreen_config'), \
+             patch.object(bridge, 'layout_state', return_value=new_layout):
+            call(bridge.DC, '/org/gnome/Mutter/DisplayConfig', bridge.DC, 'ApplyMonitorsConfig',
+                 '(uua(iiduba(ssa{sv}))a{sv})', (7, 1, layout_request, {}))
+        deadline = time.monotonic() + 2
+        while not changed and time.monotonic() < deadline:
+            time.sleep(0.01)
+        check(changed, 'MonitorsChanged was not emitted')
+        check(not closed, 'layout change must not close UU sessions')
+        state = call(bridge.DC, '/org/gnome/Mutter/DisplayConfig', bridge.DC, 'GetCurrentState')
+        check(state[0] == 8, 'display serial after layout change: %r' % (state[0],))
+        parameters = call(bridge.SC, stream, 'org.freedesktop.DBus.Properties', 'Get', '(ss)',
+                          (bridge.SC + '.Stream', 'Parameters'))[0]
+        check(parameters['size'] == (900, 1600), 'stream parameters after layout change: %r' % (parameters,))
+        call(bridge.RD, rd, bridge.RD + '.Session', 'NotifyPointerMotionAbsolute', '(sdd)',
+             (stream, 200., 100.))
         service.portal.notify.assert_called_with('NotifyPointerMotionAbsolute', 'udd', (42, 80., 160.))
         call(bridge.RD, rd, bridge.RD + '.Session', 'Stop')
         notify_calls = service.portal.notify.call_args_list
