@@ -35,6 +35,13 @@ STATE_SIGNATURE = '(ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv})'
 LAYOUT_REFRESH_SECONDS = 15
 DISPLAY_QUERY_LOG_INTERVAL_SECONDS = 60
 ROTATION_NAMES = {0: 'none', 1: 'left', 2: 'inverted', 3: 'right'}
+SUPPORTED_SCALES = (1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0)
+MIN_LOGICAL_MODE_WIDTH = 640
+MIN_LOGICAL_MODE_HEIGHT = 480
+
+
+class UnsupportedDisplayConfig(RuntimeError):
+    """客户端请求了当前兼容层不支持的显示布局配置。"""
 
 
 class WaylandProxy:
@@ -172,6 +179,16 @@ INTERFACES = {
 }
 
 
+def mode_supported_scales(width, height, current_scale):
+    scales = [scale for scale in SUPPORTED_SCALES
+              if width / scale >= MIN_LOGICAL_MODE_WIDTH and height / scale >= MIN_LOGICAL_MODE_HEIGHT]
+    if not scales:
+        scales = [1.0]
+    if float(current_scale) not in scales:
+        scales = sorted((*scales, float(current_scale)))
+    return [float(scale) for scale in scales]
+
+
 def display_state(layout):
     monitors, logical = [], []
     for monitor in layout['monitors']:
@@ -184,8 +201,9 @@ def display_state(layout):
             mode_id = str(entry['id'])
             current = mode_id == str(monitor['mode'])
             preferred = bool(entry.get('preferred', current))
+            scales = mode_supported_scales(entry['width'], entry['height'], monitor['scale'])
             modes.append((mode_id, entry['width'], entry['height'], float(entry['refresh']),
-                          float(monitor['scale']), [float(monitor['scale'])],
+                          float(monitor['scale']), scales,
                           {'is-current': GLib.Variant('b', current),
                            'is-preferred': GLib.Variant('b', preferred)}))
         monitors.append((identity, modes, {'display-name': GLib.Variant('s', monitor['friendly']),
@@ -394,6 +412,8 @@ class Bridge:
         self.display_cache = None
         self.last_query_log = None
         self.query_suppressed = 0
+        self.last_verify_log = None
+        self.verify_suppressed = 0
         self.last_layout_error = None
         self.serial = 0
         self.allowed = {}
@@ -478,6 +498,17 @@ class Bridge:
         else:
             self.query_suppressed += 1
 
+    def log_display_verify(self, serial, monitors):
+        now = time.monotonic()
+        last = getattr(self, 'last_verify_log', None)
+        suppressed = getattr(self, 'verify_suppressed', 0)
+        if last is None or now - last >= DISPLAY_QUERY_LOG_INTERVAL_SECONDS:
+            log('display_config_verified', serial=serial, monitors=monitors, suppressed=suppressed)
+            self.last_verify_log = now
+            self.verify_suppressed = 0
+        else:
+            self.verify_suppressed = suppressed + 1
+
     @staticmethod
     def monitor_modes(monitor):
         return monitor.get('modes') or [dict(
@@ -505,15 +536,13 @@ class Bridge:
             raise RuntimeError('Invalid monitor configuration serial')
         if not isinstance(logical_monitors, list) or not isinstance(properties, dict):
             raise RuntimeError('Invalid ApplyMonitorsConfig arguments')
-        log('display_config_request', serial=serial, method=method,
-            logical_monitors=len(logical_monitors))
         if serial != self.layout['serial']:
             raise RuntimeError('Invalid monitor configuration serial')
         if method not in (0, 1, 2):
-            raise RuntimeError(f'Unsupported monitor configuration method {method}')
+            raise UnsupportedDisplayConfig(f'Unsupported monitor configuration method {method}')
         current_monitors = {m['connector']: m for m in self.layout['monitors']}
         if not current_monitors:
-            raise RuntimeError('No KDE monitor available')
+            raise UnsupportedDisplayConfig('No KDE monitor available')
         desired = {}
         requested_primary = None
         for logical in logical_monitors:
@@ -525,11 +554,11 @@ class Bridge:
             if type(scale) not in (int, float) or not math.isfinite(scale) or not 0.5 <= scale <= 4:
                 raise RuntimeError('Invalid logical monitor scale')
             if type(transform) is not int or transform not in ROTATION_NAMES:
-                raise RuntimeError('Unsupported logical monitor transform')
+                raise UnsupportedDisplayConfig('Unsupported logical monitor transform')
             if type(primary) is not bool:
                 raise RuntimeError('Invalid logical monitor primary flag')
             if not isinstance(physicals, list) or len(physicals) != 1:
-                raise RuntimeError('Mirrored or spanning logical monitors are not supported')
+                raise UnsupportedDisplayConfig('Mirrored or spanning logical monitors are not supported')
             physical = physicals[0]
             if not isinstance(physical, (tuple, list)) or len(physical) != 3:
                 raise RuntimeError('Invalid physical monitor')
@@ -539,13 +568,13 @@ class Bridge:
                 raise RuntimeError('Invalid physical monitor')
             monitor = current_monitors.get(connector)
             if monitor is None:
-                raise RuntimeError(f'Unsupported output {connector}')
+                raise UnsupportedDisplayConfig(f'Unsupported output {connector}')
             if connector in desired:
                 raise RuntimeError(f'Duplicate output {connector}')
             mode = next((entry for entry in self.monitor_modes(monitor)
                          if str(entry['id']) == mode_id), None)
             if mode is None:
-                raise RuntimeError(f'Unknown mode {mode_id} for output {connector}')
+                raise UnsupportedDisplayConfig(f'Unknown mode {mode_id} for output {connector}')
             desired[connector] = dict(monitor=monitor, mode=str(mode['id']), x=x, y=y,
                                       scale=float(scale), transform=transform, primary=primary)
             if primary:
@@ -553,15 +582,19 @@ class Bridge:
                     raise RuntimeError('Multiple primary monitors')
                 requested_primary = connector
         if set(desired) != set(current_monitors):
-            raise RuntimeError('Disabling or adding monitors is not supported')
+            raise UnsupportedDisplayConfig('Disabling or adding monitors is not supported')
         current_primary = next((connector for connector, monitor in current_monitors.items()
                                 if monitor.get('primary')), None)
         if requested_primary != current_primary:
-            raise RuntimeError('Changing primary monitor is not supported')
+            raise UnsupportedDisplayConfig('Changing primary monitor is not supported')
         requested_arguments = self.kscreen_arguments(desired)
+        monitor_summary = [dict(connector=connector, mode=spec['mode'], scale=spec['scale'],
+                                transform=spec['transform'], x=spec['x'], y=spec['y'])
+                           for connector, spec in sorted(desired.items())]
         if method == 0:
-            log('display_config_verified', monitors=sorted(desired))
+            self.log_display_verify(serial, monitor_summary)
             return
+        log('display_config_request', serial=serial, method=method, monitors=monitor_summary)
         current_specs = {
             connector: dict(monitor=monitor, mode=str(monitor['mode']),
                             x=monitor['logical_x'], y=monitor['logical_y'], scale=float(monitor['scale']),
@@ -577,10 +610,7 @@ class Bridge:
                 log('display_config_restore_failed', reason=str(restore_error))
             log('display_config_apply_failed', method=method, reason=str(error))
             raise
-        log('display_config_applied', method=method,
-            monitors=[dict(connector=connector, mode=spec['mode'], scale=spec['scale'],
-                           transform=spec['transform'])
-                      for connector, spec in sorted(desired.items())])
+        log('display_config_applied', method=method, monitors=monitor_summary)
         try:
             new_layout = layout_state()
         except Exception as error:
@@ -614,6 +644,9 @@ class Bridge:
             args = params.unpack()
             result = self.call(item, sender, name, args)
             invocation.return_value(result)
+        except UnsupportedDisplayConfig as error:
+            log('dbus_call_failed', interface=iface, method=name, reason=str(error))
+            invocation.return_dbus_error('org.freedesktop.DBus.Error.NotSupported', str(error))
         except Exception as error:
             log('dbus_call_failed', interface=iface, method=name, reason=str(error))
             invocation.return_dbus_error('org.freedesktop.DBus.Error.Failed', str(error))

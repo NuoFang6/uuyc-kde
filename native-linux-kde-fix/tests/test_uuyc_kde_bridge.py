@@ -99,6 +99,7 @@ class BridgeTests(unittest.TestCase):
         serial, physical, logical, properties = state.unpack()
         self.assertEqual(serial, 7)
         self.assertEqual(physical[0][1][0][1:3], (1920, 1080))
+        self.assertEqual(physical[0][1][0][5], [1.0, 1.25, 1.5, 1.75, 2.0])
         self.assertEqual(logical[0][:3], (100, 20, 1.25))
         self.assertEqual(properties['layout-mode'], 1)
         self.assertTrue(properties['supports-changing-layout-mode'])
@@ -337,6 +338,20 @@ class BridgeTests(unittest.TestCase):
                 'output.eDP-1.rotation.left', 'output.eDP-1.position.100,20'])
             idle.assert_called_once_with(worker._apply_layout, new_layout, None)
 
+    def test_apply_monitors_config_verify_log_is_throttled(self):
+        worker = bridge.Bridge.__new__(bridge.Bridge)
+        worker.layout = dict(serial=7, monitors=[monitor()])
+        request = [(100, 20, 1.25, 0, True, [('eDP-1', '1', {})])]
+        with patch.object(bridge.time, 'monotonic', side_effect=[100.0, 101.0, 161.0]), \
+             patch.object(bridge, 'log') as log:
+            worker.apply_monitors_config((7, 0, request, {}))
+            worker.apply_monitors_config((7, 0, request, {}))
+            log.assert_called_once()
+            self.assertEqual(log.call_args.kwargs['suppressed'], 0)
+            worker.apply_monitors_config((7, 0, request, {}))
+            self.assertEqual(log.call_count, 2)
+            self.assertEqual(log.call_args.kwargs['suppressed'], 1)
+
     def test_apply_monitors_config_restores_on_failure(self):
         worker = bridge.Bridge.__new__(bridge.Bridge)
         worker.layout = dict(serial=7, monitors=[monitor()])
@@ -366,6 +381,12 @@ class BridgeTests(unittest.TestCase):
                 with self.subTest(args=args):
                     with self.assertRaises(RuntimeError):
                         worker.apply_monitors_config(args)
+        multi = dict(monitor(), connector='eDP-1', primary=True)
+        second = dict(monitor(), connector='HDMI-A-1', primary=False, logical_x=0, logical_y=0)
+        worker.layout = dict(serial=7, monitors=[multi, second])
+        with patch.object(bridge, 'log'):
+            with self.assertRaisesRegex(bridge.UnsupportedDisplayConfig, 'Disabling or adding'):
+                worker.apply_monitors_config((7, 0, [(0, 0, 1.25, 0, True, [('eDP-1', '1', {})])], {}))
 
     def test_layout_state_rejects_missing_current_mode(self):
         output = dict(name='eDP-1', connected=True, enabled=True, currentModeId='1',
@@ -405,6 +426,15 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(modes[0][6]['is-preferred'])
         self.assertFalse(modes[1][6]['is-current'])
         self.assertFalse(modes[1][6]['is-preferred'])
+        self.assertEqual(modes[0][5], [1.0, 1.25, 1.5, 1.75, 2.0])
+        self.assertEqual(modes[1][5], [1.0, 1.25, 1.5])
+
+    def test_display_state_keeps_current_scale_selectable(self):
+        multi = dict(monitor(), scale=2.5, modes=[
+            dict(id='1', width=960, height=480, refresh=60.0, preferred=True)])
+        state = bridge.display_state(dict(serial=7, monitors=[multi]))
+        modes = state.unpack()[1][0][1]
+        self.assertEqual(modes[0][5], [1.0, 2.5])
 
     def test_absolute_pointer_respects_rotation_before_scale(self):
         rotated = dict(monitor(), transform=1)
@@ -464,6 +494,12 @@ def private_contract():
         request = [(100, 20, 1.25, 0, True, [('eDP-1', '1', {})])]
         call(bridge.DC, '/org/gnome/Mutter/DisplayConfig', bridge.DC, 'ApplyMonitorsConfig',
              '(uua(iiduba(ssa{sv}))a{sv})', (7, 0, request, {}))
+        try:
+            call(bridge.DC, '/org/gnome/Mutter/DisplayConfig', bridge.DC, 'ApplyMonitorsConfig',
+                 '(uua(iiduba(ssa{sv}))a{sv})', (7, 0, [], {}))
+            check(False, 'unsupported layout must be rejected')
+        except bridge.GLib.Error as error:
+            check('NotSupported' in str(error), 'unsupported layout error: %s' % error)
         try:
             call(bridge.DC, '/org/gnome/Mutter/DisplayConfig', bridge.DC, 'ApplyMonitorsConfig',
                  '(uua(iiduba(ssa{sv}))a{sv})', (8, 0, request, {}))
