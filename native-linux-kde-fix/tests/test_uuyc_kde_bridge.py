@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, call as mock_call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 spec = importlib.util.spec_from_file_location('uuyc_kde_bridge',
@@ -221,6 +221,170 @@ class BridgeTests(unittest.TestCase):
             worker.call(dict(interface=bridge.SC, path='/cast'), ':1.client', 'CreateSession',
                         ({'remote-desktop-session-id': 'abc'},))
 
+    def test_display_state_is_cached_and_invalidated_by_serial(self):
+        worker = bridge.Bridge.__new__(bridge.Bridge)
+        worker.layout = dict(serial=1, monitors=[monitor()])
+        worker.display_cache = None
+        with patch.object(bridge, 'display_state', side_effect=lambda layout: object()) as build:
+            first = worker.current_display_state()
+            second = worker.current_display_state()
+            self.assertIs(first, second)
+            self.assertEqual(build.call_count, 1)
+            worker.layout = dict(serial=2, monitors=[monitor()])
+            third = worker.current_display_state()
+            self.assertIsNot(first, third)
+            self.assertEqual(build.call_count, 2)
+
+    def test_native_display_query_log_is_rate_limited(self):
+        worker = bridge.Bridge.__new__(bridge.Bridge)
+        worker.display_clients = set()
+        worker.last_query_log = None
+        worker.query_suppressed = 0
+        with patch.object(bridge.time, 'monotonic', side_effect=[100.0, 101.0, 161.0]), \
+             patch.object(bridge, 'log') as log:
+            worker.log_display_query(':1.a')
+            worker.log_display_query(':1.b')
+            worker.log_display_query(':1.c')
+        self.assertEqual(log.call_count, 2)
+        self.assertEqual(log.call_args_list[0].args, ('native_display_query',))
+        self.assertEqual(log.call_args_list[0].kwargs, {'client': ':1.a', 'suppressed': 0})
+        self.assertEqual(log.call_args_list[1].kwargs, {'client': ':1.c', 'suppressed': 1})
+        self.assertEqual(worker.display_clients, {':1.a', ':1.b', ':1.c'})
+
+    def test_portal_revocation_unsubscribes_and_clears_session(self):
+        bus = Mock()
+        portal = bridge.Portal(bus, Path('/unused'), Mock())
+        portal.subscription = 42
+        portal.session = '/session'
+        portal.streams = [(1, {})]
+        portal._closed()
+        bus.signal_unsubscribe.assert_called_once_with(42)
+        self.assertIsNone(portal.subscription)
+        self.assertIsNone(portal.session)
+        self.assertEqual(portal.streams, [])
+
+    def test_portal_start_replaces_old_subscription(self):
+        bus = Mock()
+        bus.signal_subscribe.return_value = 99
+        portal = bridge.Portal(bus, Path('/unused'), Mock())
+        portal.registered = True
+        portal.subscription = 12
+        portal.request = Mock(side_effect=[dict(session_handle='/session'), {}, {},
+                                           dict(devices=3, streams=[(1, {})])])
+        with patch.object(bridge.restore, 'load_restore_token', return_value=None):
+            portal.start()
+        bus.signal_unsubscribe.assert_called_once_with(12)
+        self.assertEqual(portal.subscription, 99)
+
+    def test_invalid_restore_token_is_renamed_and_replaced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / 'portal.json'
+            state.write_text('{broken', encoding='utf-8')
+            state.chmod(0o600)
+            bus = Mock()
+            portal = bridge.Portal(bus, state, Mock())
+            portal.registered = True
+            portal.request = Mock(side_effect=[dict(session_handle='/session'), {}, {},
+                                               dict(devices=3, streams=[(1, {})])])
+            with patch.object(bridge, 'log') as log:
+                portal.start()
+            self.assertFalse(state.exists())
+            self.assertTrue((Path(directory) / 'portal.json.invalid').exists())
+            log.assert_any_call('portal_state_reset', reason=ANY)
+
+    def test_portal_owner_change_resets_state_and_reauths(self):
+        worker = bridge.Bridge.__new__(bridge.Bridge)
+        worker.stopping = False
+        worker.portal = Mock()
+        worker.revoked = Mock()
+        event = Mock()
+        event.unpack.return_value = (bridge.PORTAL, ':1.old', ':1.new')
+        worker.owner_changed(None, None, None, None, None, event)
+        worker.portal.reset_after_portal_restart.assert_called_once_with()
+        worker.revoked.assert_called_once_with()
+
+    def test_bridge_close_is_idempotent(self):
+        worker = bridge.Bridge.__new__(bridge.Bridge)
+        worker.stopping = False
+        worker.reauth_source = None
+        worker.revoked = Mock()
+        worker.portal = Mock()
+        worker.bus = Mock()
+        worker.names = ['org.gnome.Mutter.RemoteDesktop']
+        worker.loop = Mock()
+        worker.close()
+        worker.close()
+        worker.revoked.assert_called_once_with()
+        worker.portal.close.assert_called_once_with()
+        self.assertEqual(worker.bus.call_sync.call_count, 1)
+        worker.loop.quit.assert_called_once_with()
+
+    def test_layout_state_rejects_missing_current_mode(self):
+        output = dict(name='eDP-1', connected=True, enabled=True, currentModeId='1',
+                      modes=[dict(id='2', size=dict(width=1920, height=1080), refreshRate=60)],
+                      pos=dict(x=0, y=0), scale=1.0, rotation=1, priority=1)
+        with patch.object(bridge, 'plasma_state', return_value=dict(outputs=[output])):
+            with self.assertRaisesRegex(RuntimeError, 'Unknown current mode'):
+                bridge.layout_state()
+
+    def test_layout_state_collects_sorted_modes_and_stable_serial(self):
+        output = dict(name='eDP-1', connected=True, enabled=True, currentModeId='1',
+                      preferredModes=['1'],
+                      modes=[dict(id='2', size=dict(width=1280, height=720), refreshRate=59.94),
+                             dict(id='1', size=dict(width=1920, height=1080), refreshRate=60.0)],
+                      pos=dict(x=0, y=0), scale=1.0, rotation=1, priority=1)
+        with patch.object(bridge, 'plasma_state', return_value=dict(outputs=[output])):
+            first = bridge.layout_state()
+            output['modes'].reverse()
+            second = bridge.layout_state()
+            output['modes'].append(dict(id='3', size=dict(width=800, height=600), refreshRate=60.0))
+            changed = bridge.layout_state()
+        self.assertEqual(first['serial'], second['serial'])
+        self.assertNotEqual(first['serial'], changed['serial'])
+        self.assertEqual([m['id'] for m in first['monitors'][0]['modes']], ['1', '2'])
+        self.assertTrue(first['monitors'][0]['modes'][0]['preferred'])
+        self.assertFalse(first['monitors'][0]['modes'][1]['preferred'])
+
+    def test_display_state_exposes_all_modes(self):
+        multi = dict(monitor(), modes=[
+            dict(id='1', width=1920, height=1080, refresh=60.0, preferred=True),
+            dict(id='2', width=1280, height=720, refresh=59.94, preferred=False)])
+        state = bridge.display_state(dict(serial=7, monitors=[multi]))
+        _, physical, _, _ = state.unpack()
+        modes = physical[0][1]
+        self.assertEqual([m[0] for m in modes], ['1', '2'])
+        self.assertTrue(modes[0][6]['is-current'])
+        self.assertTrue(modes[0][6]['is-preferred'])
+        self.assertFalse(modes[1][6]['is-current'])
+        self.assertFalse(modes[1][6]['is-preferred'])
+
+    def test_absolute_pointer_respects_rotation_before_scale(self):
+        rotated = dict(monitor(), transform=1)
+        worker = bridge.Bridge.__new__(bridge.Bridge)
+        worker.portal = Mock()
+        worker.objects = {'/stream': dict(owner=':1.client', started=True, monitor=rotated)}
+        worker.portal.stream.return_value = (42, {})
+        worker.input(dict(owner=':1.client'), 'NotifyPointerMotionAbsolute', ('/stream', 100., 200.))
+        worker.portal.notify.assert_called_with('NotifyPointerMotionAbsolute', 'udd', (42, 160., 80.))
+        # Parameters 同样交换宽高并折算逻辑尺寸。
+        worker.objects['/stream']['interface'] = bridge.SC + '.Stream'
+        parameters = worker.property(None, None, '/stream', bridge.SC + '.Stream', 'Parameters').unpack()
+        self.assertEqual(parameters['size'], (864, 1536))
+
+    def test_mixed_dpi_multi_monitor_layout_is_stable(self):
+        outputs = [
+            dict(name='DP-1', connected=True, enabled=True, currentModeId='1',
+                 modes=[dict(id='1', size=dict(width=2560, height=1440), refreshRate=60.0)],
+                 pos=dict(x=1920, y=0), scale=1.5, rotation=1, priority=0),
+            dict(name='eDP-1', connected=True, enabled=True, currentModeId='1',
+                 modes=[dict(id='1', size=dict(width=1920, height=1080), refreshRate=60.0)],
+                 pos=dict(x=0, y=0), scale=1.0, rotation=1, priority=1)]
+        with patch.object(bridge, 'plasma_state', return_value=dict(outputs=outputs)):
+            layout = bridge.layout_state()
+        self.assertEqual([m['connector'] for m in layout['monitors']], ['DP-1', 'eDP-1'])
+        self.assertEqual([m['scale'] for m in layout['monitors']], [1.5, 1.0])
+        self.assertTrue(layout['monitors'][1]['primary'])
+
 
 def private_contract():
     """在不做真实取屏的情况下测试 Gio 编组与会话生命周期。"""
@@ -249,9 +413,18 @@ def private_contract():
     try:
         state = call(bridge.DC, '/org/gnome/Mutter/DisplayConfig', bridge.DC, 'GetCurrentState')
         check(state[0] == 7, 'display serial')
+        try:
+            call(bridge.DC, '/org/gnome/Mutter/DisplayConfig', bridge.DC, 'ApplyMonitorsConfig',
+                 '(uua(iiduba(ssa{sv}))a{sv})', (7, 0, [], {}))
+            check(False, 'ApplyMonitorsConfig must be rejected')
+        except bridge.GLib.Error as error:
+            check('NotSupported' in str(error), 'ApplyMonitorsConfig error: %s' % error)
         rd = call(bridge.RD, '/org/gnome/Mutter/RemoteDesktop', bridge.RD, 'CreateSession')[0]
         session_id = call(bridge.RD, rd, 'org.freedesktop.DBus.Properties', 'Get', '(ss)',
                           (bridge.RD + '.Session', 'SessionId'))[0]
+        caps = call(bridge.RD, rd, 'org.freedesktop.DBus.Properties', 'Get', '(ss)',
+                    (bridge.RD + '.Session', 'CapsLockState'))[0]
+        check(isinstance(caps, bool), 'CapsLockState type')
         sc = call(bridge.SC, '/org/gnome/Mutter/ScreenCast', bridge.SC, 'CreateSession', '(a{sv})',
                   ({'remote-desktop-session-id': bridge.GLib.Variant('s', session_id)},))[0]
         stream = call(bridge.SC, sc, bridge.SC + '.Session', 'RecordMonitor', '(sa{sv})',
@@ -269,12 +442,22 @@ def private_contract():
         check(nodes == [42], 'pipewire stream nodes: %r' % (nodes,))
         call(bridge.RD, rd, bridge.RD + '.Session', 'NotifyKeyboardKeycode', '(ub)', (79, True))
         service.portal.notify.assert_called_with('NotifyKeyboardKeycode', 'iu', (79, 1))
+        call(bridge.RD, rd, bridge.RD + '.Session', 'NotifyPointerButton', '(ib)', (272, True))
+        service.portal.notify.assert_called_with('NotifyPointerButton', 'iu', (272, 1))
+        call(bridge.RD, rd, bridge.RD + '.Session', 'NotifyPointerMotionRelative', '(dd)', (2., -3.))
+        service.portal.notify.assert_called_with('NotifyPointerMotion', 'dd', (2., -3.))
+        call(bridge.RD, rd, bridge.RD + '.Session', 'NotifyPointerAxis', '(ddu)', (1., 2., 3))
+        service.portal.notify.assert_called_with('NotifyPointerAxis', 'dd', (-1., -2.))
         call(bridge.RD, rd, bridge.RD + '.Session', 'NotifyPointerMotionAbsolute', '(sdd)',
              (stream, 100., 200.))
         # 物理缓冲坐标按 1.25 的输出缩放折算。
         service.portal.notify.assert_called_with('NotifyPointerMotionAbsolute', 'udd', (42, 80., 160.))
         call(bridge.RD, rd, bridge.RD + '.Session', 'Stop')
-        service.portal.notify.assert_called_with('NotifyKeyboardKeycode', 'iu', (79, 0))
+        notify_calls = service.portal.notify.call_args_list
+        check(mock_call('NotifyKeyboardKeycode', 'iu', (79, 0)) in notify_calls,
+              'released key missing: %r' % (notify_calls,))
+        check(mock_call('NotifyPointerButton', 'iu', (272, 0)) in notify_calls,
+              'released button missing: %r' % (notify_calls,))
         check(set(service.objects) == {'/org/gnome/Mutter/DisplayConfig',
                                        '/org/gnome/Mutter/RemoteDesktop', '/org/gnome/Mutter/ScreenCast'},
               'remaining objects: %r' % (set(service.objects),))

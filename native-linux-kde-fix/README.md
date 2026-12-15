@@ -7,9 +7,9 @@
 ## 验证状态
 
 - 支持环境：Arch 系、KDE Plasma Wayland、x86_64。
-- `sh test.sh` 覆盖桥接 D-Bus 分派、Wayland 代理转发、剪贴板桥、几何转换和桌面总线身份（bus-probe），并校验两个 systemd 用户单元。
+- `sh test.sh` 覆盖桥接 D-Bus 分派、Wayland 代理转发、剪贴板桥（X11 与原生 Wayland）、几何/缩放/旋转转换和桌面总线身份（bus-probe），并校验两个 systemd 用户单元。
 - 其他发行版、KDE 与客户端版本未经验证。兼容层依赖客户端使用的 Mutter 私有接口，不保证未来版本兼容。
-- 长期画面稳定性、完整键盘功能、远程图像/文件剪贴板、登录界面和无人登录远控不在验证范围内。
+- 已验证锁屏状态下可以从远程查看并解锁；远程修改分辨率/缩放暂不支持（`ApplyMonitorsConfig` 返回 `NotSupported`）；登录界面和无人登录远控不在验证范围内。
 
 ## 构建内容
 
@@ -20,10 +20,11 @@
 | 文件 | 用途 |
 | --- | --- |
 | `scripts/uuyc-kde-bridge.py` | Mutter D-Bus 接口、KDE Portal 取屏输入、Wayland 转发端点 |
-| `scripts/desktop_backend.py` | KScreen 几何与 Plasma 环境判断 |
-| `scripts/probe-wayland-portal.py` | Portal 授权状态持久化与诊断 |
+| `scripts/desktop_backend.py` | KScreen 查询与 Plasma 环境判断 |
+| `scripts/portal_state.py` | Portal restore token 的安全读取与持久化 |
+| `scripts/probe-wayland-portal.py` | 开发期 Wayland/Portal 诊断工具（不随包安装，需要另建 native-presenter） |
 | `src/uuyc_kde_bus.c` | UU 后台连接桌面总线的身份修正及 Wayland 端点选择 |
-| `src/uu_clipboard_bridge.c` | UU 客户端与 KDE Wayland 剪贴板适配 |
+| `src/uu_clipboard_bridge.c` | UU 客户端与 KDE Wayland 剪贴板适配（`--auto` / `--native-x11`） |
 | `build.sh` | 编译两个 C 组件 |
 | `systemd/` | 两个用户单元（安装到 `/usr/lib/systemd/user/`） |
 | `test.sh` | 隔离测试与服务单元校验 |

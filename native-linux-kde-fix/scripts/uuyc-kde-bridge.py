@@ -8,7 +8,6 @@ import argparse
 import array
 import fcntl
 import hashlib
-import importlib.util
 import json
 import math
 import os
@@ -23,6 +22,7 @@ import time
 from gi.repository import Gio, GLib, GLibUnix
 
 from desktop_backend import plasma_state, plasma_wayland
+import portal_state as restore
 
 RD = 'org.gnome.Mutter.RemoteDesktop'
 SC = 'org.gnome.Mutter.ScreenCast'
@@ -32,6 +32,8 @@ PORTAL_PATH = '/org/freedesktop/portal/desktop'
 REMOTE = 'org.freedesktop.portal.RemoteDesktop'
 CAST = 'org.freedesktop.portal.ScreenCast'
 STATE_SIGNATURE = '(ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv})'
+LAYOUT_REFRESH_SECONDS = 15
+DISPLAY_QUERY_LOG_INTERVAL_SECONDS = 60
 
 
 class WaylandProxy:
@@ -129,11 +131,6 @@ class WaylandProxy:
         self.path.unlink(missing_ok=True)
         self.lock.close()
 
-spec = importlib.util.spec_from_file_location('uuyc_portal_state', Path(__file__).with_name('probe-wayland-portal.py'))
-restore = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(restore)
-
-
 def log(event, **fields):
     print(json.dumps(dict(event=event, **fields)), flush=True)
 
@@ -156,6 +153,7 @@ INTERFACES = {
     SC: interface(SC, method('CreateSession', 'a{sv}', 'o') +
                   '<property name="Version" type="i" access="read"/>'),
     DC: interface(DC, method('GetCurrentState', outputs='u|a((ssss)a(siiddada{sv})a{sv})|a(iiduba(ssss)a{sv})|a{sv}') +
+                  method('ApplyMonitorsConfig', 'u|u|a(iiduba(ssa{sv}))|a{sv}') +
                   '<signal name="MonitorsChanged"/>'),
     RD + '.Session': interface(RD + '.Session', method('Start') + method('Stop') +
         method('NotifyKeyboardKeycode', 'u|b') + method('NotifyKeyboardKeysym', 'u|b') +
@@ -177,10 +175,19 @@ def display_state(layout):
     monitors, logical = [], []
     for monitor in layout['monitors']:
         identity = (monitor['connector'], 'KDE', monitor['friendly'], '')
-        mode = (str(monitor['mode']), monitor['width'], monitor['height'], float(monitor['refresh']),
-                float(monitor['scale']), [float(monitor['scale'])],
-                {'is-current': GLib.Variant('b', True), 'is-preferred': GLib.Variant('b', True)})
-        monitors.append((identity, [mode], {'display-name': GLib.Variant('s', monitor['friendly']),
+        monitor_modes = monitor.get('modes') or [dict(
+            id=monitor['mode'], width=monitor['width'], height=monitor['height'],
+            refresh=monitor['refresh'], preferred=True)]
+        modes = []
+        for entry in monitor_modes:
+            mode_id = str(entry['id'])
+            current = mode_id == str(monitor['mode'])
+            preferred = bool(entry.get('preferred', current))
+            modes.append((mode_id, entry['width'], entry['height'], float(entry['refresh']),
+                          float(monitor['scale']), [float(monitor['scale'])],
+                          {'is-current': GLib.Variant('b', current),
+                           'is-preferred': GLib.Variant('b', preferred)}))
+        monitors.append((identity, modes, {'display-name': GLib.Variant('s', monitor['friendly']),
                         'is-builtin': GLib.Variant('b', monitor['connector'].startswith('eDP'))}))
         # Portal 与 Mutter 都使用合成器的逻辑坐标。
         logical.append((monitor['logical_x'], monitor['logical_y'], float(monitor['scale']),
@@ -195,16 +202,42 @@ def layout_state():
     for output in raw['outputs']:
         if not output.get('enabled') or not output.get('connected') or output.get('replicationSource', 0):
             continue
-        mode = next(m for m in output['modes'] if m['id'] == output['currentModeId'])
+        modes = output.get('modes')
+        if not isinstance(modes, list):
+            raise RuntimeError(f"Invalid KDE mode list for output {output.get('name')}")
+        mode = next((m for m in modes if m.get('id') == output.get('currentModeId')), None)
+        if mode is None:
+            raise RuntimeError(f"Unknown current mode {output.get('currentModeId')} for output {output.get('name')}")
+        preferred_ids = {str(item) for item in (output.get('preferredModes') or []) if item is not None}
+        if not preferred_ids:
+            preferred_ids = {str(output.get('currentModeId'))}
+        mode_entries = []
+        for item in modes:
+            size = item.get('size') if isinstance(item, dict) else None
+            refresh = item.get('refreshRate') if isinstance(item, dict) else None
+            if (not isinstance(size, dict) or type(size.get('width')) is not int or
+                    type(size.get('height')) is not int or size['width'] <= 0 or size['height'] <= 0 or
+                    type(refresh) not in (int, float) or not math.isfinite(refresh) or refresh <= 0 or
+                    item.get('id') is None):
+                continue
+            mode_entries.append(dict(id=str(item['id']), width=size['width'], height=size['height'],
+                                     refresh=float(refresh), preferred=str(item['id']) in preferred_ids))
+        mode_entries.sort(key=lambda item: (item['id'], item['width'], item['height'], item['refresh']))
+        if not any(item['id'] == str(mode['id']) for item in mode_entries):
+            mode_entries.append(dict(id=str(mode['id']), width=mode['size']['width'],
+                                     height=mode['size']['height'], refresh=float(mode['refreshRate']),
+                                     preferred=str(mode['id']) in preferred_ids))
         scale = output['scale']
         if not math.isfinite(scale) or scale <= 0:
             raise ValueError('Invalid KDE output scale')
-        monitors.append(dict(connector=output['name'], friendly=output['name'], mode=mode['id'],
+        monitors.append(dict(connector=output['name'], friendly=output['name'], mode=str(mode['id']),
             width=mode['size']['width'], height=mode['size']['height'], refresh=mode['refreshRate'],
+            modes=mode_entries,
             logical_x=output['pos']['x'], logical_y=output['pos']['y'], scale=scale,
             transform={1: 0, 2: 1, 4: 2, 8: 3}[output['rotation']], priority=output.get('priority', 0)))
     if not monitors:
         raise RuntimeError('No enabled KDE monitor')
+    monitors.sort(key=lambda m: m['connector'])
     primary = min(monitors, key=lambda m: (m['priority'] or 999, m['logical_y'], m['logical_x']))
     for monitor in monitors:
         monitor['primary'] = monitor is primary
@@ -275,10 +308,19 @@ class Portal:
                 self.registered = True
             self.session = self.request(REMOTE, 'CreateSession', '(a{sv})', (),
                 {'session_handle_token': GLib.Variant('s', 'uuyc_kde_' + secrets.token_hex(12))})['session_handle']
+            self._unsubscribe()
             self.subscription = self.bus.signal_subscribe(PORTAL, 'org.freedesktop.portal.Session',
                 'Closed', self.session, None, Gio.DBusSignalFlags.NONE, self._closed)
             options = {'types': GLib.Variant('u', 3), 'persist_mode': GLib.Variant('u', 2)}
-            token = restore.load_restore_token(self.state_file)
+            try:
+                token = restore.load_restore_token(self.state_file)
+            except (RuntimeError, ValueError, OSError) as error:
+                try:
+                    self.state_file.replace(self.state_file.with_name(self.state_file.name + '.invalid'))
+                except OSError:
+                    pass
+                log('portal_state_reset', reason=str(error))
+                token = None
             if token:
                 options['restore_token'] = GLib.Variant('s', token)
             self.request(REMOTE, 'SelectDevices', '(oa{sv})', (self.session,), options)
@@ -300,15 +342,25 @@ class Portal:
         finally:
             self.busy = False
 
+    def _unsubscribe(self):
+        if self.subscription:
+            self.bus.signal_unsubscribe(self.subscription)
+            self.subscription = None
+
     def _closed(self, *args):
+        self._unsubscribe()
         self.session = None
         self.streams = []
         self.on_closed()
 
+    def reset_after_portal_restart(self):
+        self._unsubscribe()
+        self.session = None
+        self.streams = []
+        self.registered = False
+
     def close(self):
-        if self.subscription:
-            self.bus.signal_unsubscribe(self.subscription)
-            self.subscription = None
+        self._unsubscribe()
         if self.session:
             try:
                 self.call('org.freedesktop.portal.Session', 'Close', path=self.session)
@@ -337,9 +389,14 @@ class Bridge:
         self.portal = Portal(self.bus, state_file, self.revoked)
         self.objects, self.names = {}, []
         self.layout = layout_state()
+        self.display_cache = None
+        self.last_query_log = None
+        self.query_suppressed = 0
+        self.last_layout_error = None
         self.serial = 0
         self.allowed = {}
         self.display_clients = set()
+        self.unsupported_config_methods = set()
         self.loop = GLib.MainLoop()
         self.reauth_source = None
         self.reauth_failures = 0
@@ -355,7 +412,7 @@ class Bridge:
             self.register('/' + name.replace('.', '/'), name)
         self.subscription = self.bus.signal_subscribe('org.freedesktop.DBus', 'org.freedesktop.DBus',
             'NameOwnerChanged', '/org/freedesktop/DBus', None, Gio.DBusSignalFlags.NONE, self.owner_changed)
-        self.timer = GLib.timeout_add_seconds(3, self.refresh)
+        self.timer = GLib.timeout_add_seconds(LAYOUT_REFRESH_SECONDS, self.refresh)
         # 缓慢的 KScreen 查询不能阻塞 D-Bus 输入分发：放到工作线程执行，
         # 再把结果交回 GLib 主循环应用。
         self.layout_query_lock = threading.Lock()
@@ -403,13 +460,34 @@ class Bridge:
                 return
         raise PermissionError('This compatibility service accepts only the installed native UU client')
 
+    def current_display_state(self):
+        serial = self.layout['serial']
+        if self.display_cache is None or self.display_cache[0] != serial:
+            self.display_cache = (serial, display_state(self.layout))
+        return self.display_cache[1]
+
+    def log_display_query(self, sender):
+        self.display_clients.add(sender)
+        now = time.monotonic()
+        if self.last_query_log is None or now - self.last_query_log >= DISPLAY_QUERY_LOG_INTERVAL_SECONDS:
+            log('native_display_query', client=sender, suppressed=self.query_suppressed)
+            self.last_query_log = now
+            self.query_suppressed = 0
+        else:
+            self.query_suppressed += 1
+
     def dispatch(self, connection, sender, path, iface, name, params, invocation):
         try:
             if iface == DC:
-                if sender not in self.display_clients:
-                    self.display_clients.add(sender)
-                    log('native_display_query', client=sender)
-                invocation.return_value(display_state(self.layout))
+                if name != 'GetCurrentState':
+                    if name not in self.unsupported_config_methods:
+                        self.unsupported_config_methods.add(name)
+                        log('display_config_unsupported', method=name)
+                    invocation.return_dbus_error('org.freedesktop.DBus.Error.NotSupported',
+                                                 f'DisplayConfig method {name} is not supported')
+                    return
+                self.log_display_query(sender)
+                invocation.return_value(self.current_display_state())
                 return
             self.authorize_caller(sender)
             item = self.objects[path]
@@ -492,9 +570,11 @@ class Bridge:
             node, _ = self.portal.stream(stream['monitor'])
             # UU 以它收到的物理缓冲尺寸定位流，而 Mutter 与 KDE 的 Portal
             # 用合成器逻辑坐标接收绝对指针位置。不做换算的话，小数缩放下
-            # 指针会向右下偏移 scale 倍。
+            # 指针会向右下偏移 scale 倍；旋转 90/270 度时先交换物理轴。
             scale = float(stream['monitor']['scale'])
             x, y = args[1], args[2]
+            if stream['monitor'].get('transform') in (1, 3):
+                x, y = y, x
             if scale != 1.0:
                 x, y = x / scale, y / scale
             self.portal.notify(name, 'udd', (node, x, y))
@@ -560,6 +640,12 @@ class Bridge:
 
     def owner_changed(self, *args):
         name, old, new = args[5].unpack()
+        if name == PORTAL and old and old != new:
+            if not self.stopping:
+                log('portal_owner_changed', old=old, new=new)
+                self.portal.reset_after_portal_restart()
+                self.revoked()
+            return
         if not new:
             self.allowed.pop(name, None)
             self.display_clients.discard(name)
@@ -630,26 +716,35 @@ class Bridge:
             layout, error = None, str(exc)
         GLib.idle_add(self._apply_layout, layout, error)
 
+    def report_layout_error(self, reason):
+        if reason != self.last_layout_error:
+            log('display_query_failed', reason=reason)
+            self.last_layout_error = reason
+
     def _apply_layout(self, layout, error):
         with self.layout_query_lock:
             self.layout_query_pending = False
         if self.stopping:
             return False
         if error is not None:
-            log('display_query_failed', reason=error)
+            self.report_layout_error(error)
             return False
         try:
             if layout['serial'] != self.layout['serial']:
                 self.revoked()
                 self.portal.close()
                 self.layout = layout
+                self.display_cache = None
                 self.bus.emit_signal(None, '/org/gnome/Mutter/DisplayConfig', DC, 'MonitorsChanged', None)
                 log('display_layout_changed')
+            self.last_layout_error = None
         except Exception as exc:
-            log('display_query_failed', reason=str(exc))
+            self.report_layout_error(str(exc))
         return False
 
     def close(self):
+        if self.stopping:
+            return
         self.stopping = True
         if self.reauth_source is not None:
             GLib.source_remove(self.reauth_source)

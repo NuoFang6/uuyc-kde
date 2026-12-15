@@ -8,10 +8,11 @@ ConditionEnvironment=XDG_SESSION_TYPE=wayland
 
 [Service]
 Type=simple
-ExecStart=/usr/lib/uuyc-kde/uu-clipboard-bridge --native-x11 ${DISPLAY}
+ExecStart=/usr/lib/uuyc-kde/uu-clipboard-bridge --auto
 Environment=UURB_CLIPBOARD_WAYLAND=1
 Restart=on-failure
 RestartSec=3
+TimeoutStopSec=15
 UMask=0077
 NoNewPrivileges=yes
 LimitCORE=0

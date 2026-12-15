@@ -200,6 +200,22 @@ class NativeWaylandClipboardTests(unittest.TestCase):
         self.copy_native({'text/plain': b'controller text'})
         self.wait_for(lambda: b'unchanged desktop->uu' in self.read_log())
 
+    def test_auto_mode_uses_display_environment(self):
+        os.killpg(self.bridge.pid, signal.SIGTERM)
+        self.bridge.wait(timeout=5)
+        self.log.seek(0)
+        self.log.truncate()
+        environment = dict(self.environment, DISPLAY=self.uu)
+        self.bridge = subprocess.Popen(
+            [str(self.build / 'uu-clipboard-bridge'), '--auto'],
+            env=environment, stdout=subprocess.DEVNULL, stderr=self.log,
+            start_new_session=True)
+        self.wait_for(lambda: self.read_log().count(b'bridge connected') >= 1)
+        self.assertIn(f'uu={self.uu} desktop={self.uu}'.encode(), self.read_log())
+        text = b'auto display clipboard'
+        self.copy_native({'text/plain;charset=utf-8': text})
+        self.wait_for(lambda: self.paste() == text)
+
     def test_native_uu_same_display_receives_wayland_text_without_echo(self):
         os.killpg(self.bridge.pid, signal.SIGTERM)
         self.bridge.wait(timeout=5)

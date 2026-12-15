@@ -30,6 +30,7 @@ jobs:
         run: |
           set -euo pipefail
           /usr/bin/python3 -m py_compile native-linux-kde-fix/scripts/*.py
+          (cd native-linux-kde-fix && /usr/bin/python3 -m unittest tests.test_desktop_backend)
           bash -n native-linux-kde-fix/build.sh
           bash -n native-linux-kde-fix/scripts/build-clipboard-bridge.sh
           bash -n packaging/arch/PKGBUILD

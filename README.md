@@ -52,6 +52,13 @@ sudo pacman -R uuyc-kde
 | 输出查询超时判死 | 插拔显示器或改分辨率后远控永久失效 | `kscreen-doctor` 超时改为退避重试，而非直接判定无显示器 |
 | 会话撤销后无法恢复 | `Could not register app ID: Connection already associated with an application ID` | Portal `Register` 只做一次；会话被撤销后异步重新授权（指数退避，最多 5 次） |
 
+## 实现原理与能力边界
+
+- 网易 UU 远程官方 Linux 版通过 GNOME Mutter 的私有 D-Bus 接口（`RemoteDesktop`、`ScreenCast`、`DisplayConfig`）支持 Wayland；当前包内的 UU GUI 仍通过 XWayland 运行（官方 Qt 包未带 Wayland 平台插件）。
+- 本兼容包在 KDE Wayland 上冒充这些 Mutter 接口，将其转换为 `xdg-desktop-portal` 的 `RemoteDesktop` / `ScreenCast` 与 PipeWire 取屏；剪贴板桥使用 KWin 的 `ext-data-control-v1` 与 XWayland 剪贴板互通。
+- 已验证：取屏与键鼠输入、分数缩放输入换算、剪贴板文本/图片/文件列表双向互通、锁屏状态下远程查看并解锁。
+- 未验证或暂不支持：通过远控修改被控端分辨率/缩放（`ApplyMonitorsConfig` 返回 `NotSupported`）、GNOME Shell 拖拽扩展对应的拖拽会话能力、登录界面及未登录远控；其他桌面环境或 KDE/UU 版本不保证兼容。
+
 ## 致谢
 
 本项目参考并使用了以下项目的实现思路或代码：

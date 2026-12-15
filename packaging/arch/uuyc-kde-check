@@ -14,7 +14,7 @@ case "${1:-}" in
     doctor)
         printf '%s\n' '── 最近日志 ──'
         journalctl --user -u uuyc-kde-bridge -u uuyc-kde-clipboard -n 30 --no-pager 2>/dev/null |
-            grep -v 'AtSpiAdaptor' || true
+            grep -v -E 'AtSpiAdaptor|native_display_query' || true
         ;;
 
     ''|-h|--help|help)

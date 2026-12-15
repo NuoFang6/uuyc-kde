@@ -58,6 +58,21 @@ class SilentOwner:
         self.xlib.XCloseDisplay(self.display)
 
 
+def clear_clipboard(display):
+    xlib = ctypes.CDLL(ctypes.util.find_library("X11"))
+    xlib.XOpenDisplay.restype = ctypes.c_void_p
+    xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    xlib.XInternAtom.restype = ctypes.c_ulong
+    xlib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    xlib.XSetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    xlib.XFlush.argtypes = [ctypes.c_void_p]
+    xlib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    handle = xlib.XOpenDisplay(display.encode())
+    xlib.XSetSelectionOwner(handle, xlib.XInternAtom(handle, b"CLIPBOARD", 0), 0, 0)
+    xlib.XFlush(handle)
+    xlib.XCloseDisplay(handle)
+
+
 @unittest.skipUnless(all(shutil.which(tool) for tool in TOOLS), "需要 Xvfb、xclip 和 xprop")
 class ClipboardBridgeTests(unittest.TestCase):
     @classmethod
@@ -281,6 +296,16 @@ class ClipboardBridgeTests(unittest.TestCase):
             return "UURB_CLIPBOARD_WAKE(CARDINAL)" in result.stdout
         self.wait_for(lambda: touched(self.uu), "UU root property was never touched")
         self.assertFalse(touched(self.desktop))
+
+    def test_same_content_is_reoffered_after_clipboard_is_cleared(self):
+        self.copy(self.desktop, "same clipboard content")
+        self.wait_for(lambda: self.paste(self.uu) == "same clipboard content",
+                      "initial copy did not reach UU")
+        clear_clipboard(self.uu)
+        self.wait_for(lambda: self.paste(self.uu) is None, "clearing UU clipboard failed")
+        self.copy(self.desktop, "same clipboard content")
+        self.wait_for(lambda: self.paste(self.uu) == "same clipboard content",
+                      "same content was not reoffered after SelectionClear")
 
     def test_keeps_serving_and_queueing_while_an_owner_hangs(self):
         self.copy(self.desktop, "desktop copy")

@@ -2,7 +2,7 @@
 
 pkgname=uuyc-kde
 pkgver=4.50.0.7156
-pkgrel=1
+pkgrel=2
 pkgdesc='网易 UU 远程 Linux 客户端（KDE Wayland 兼容修复）'
 arch=('x86_64')
 url='https://github.com/springtwr/uuyc-kde'
@@ -97,7 +97,7 @@ package() {
     install -dm755 "$lib"
     install -m0644 native-linux-kde-fix/scripts/uuyc-kde-bridge.py \
                    native-linux-kde-fix/scripts/desktop_backend.py \
-                   native-linux-kde-fix/scripts/probe-wayland-portal.py "$lib/"
+                   native-linux-kde-fix/scripts/portal_state.py "$lib/"
     install -m0755 "native-linux-kde-fix/build/helpers/uu-clipboard-bridge" "$lib/"
     install -m0644 "native-linux-kde-fix/build/helpers/bus.so" "$lib/"
 

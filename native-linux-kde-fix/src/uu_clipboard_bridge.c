@@ -353,6 +353,57 @@ static size_t read_cmdline(pid_t pid, char *buffer, size_t size)
     return length;
 }
 
+static int parse_xwayland_cmdline(const char *cmdline, size_t length, struct side *desktop)
+{
+    char *argument = (char *)cmdline + strlen(cmdline) + 1;
+    char *previous = NULL;
+
+    desktop->display_name[0] = desktop->authority[0] = '\0';
+    while (argument < cmdline + length) {
+        if (argument[0] == ':' && desktop->display_name[0] == '\0' &&
+            strlen(argument) < sizeof(desktop->display_name))
+            strcpy(desktop->display_name, argument);
+        if (previous != NULL && strcmp(previous, "-auth") == 0 &&
+            strlen(argument) < sizeof(desktop->authority))
+            strcpy(desktop->authority, argument);
+        previous = argument;
+        argument += strlen(argument) + 1;
+    }
+    return desktop->display_name[0] != '\0';
+}
+
+/* 不依赖 UU 进程：从 /proc 查找当前用户的 Xwayland 显示与 -auth 路径。 */
+static int discover_desktop_display(struct side *desktop)
+{
+    DIR *processes = opendir("/proc");
+    struct dirent *entry;
+    int found = 0;
+
+    if (processes == NULL)
+        return 0;
+    while ((entry = readdir(processes)) != NULL && !found) {
+        char cmdline[8192], proc_path[64];
+        struct stat info;
+        pid_t pid = (pid_t)strtol(entry->d_name, NULL, 10);
+        size_t length;
+        const char *basename;
+
+        if (pid <= 0)
+            continue;
+        snprintf(proc_path, sizeof(proc_path), "/proc/%d", (int)pid);
+        if (stat(proc_path, &info) != 0 || info.st_uid != getuid())
+            continue;
+        length = read_cmdline(pid, cmdline, sizeof(cmdline));
+        if (length == 0)
+            continue;
+        basename = strrchr(cmdline, '/') ? strrchr(cmdline, '/') + 1 : cmdline;
+        if (strcmp(basename, "Xwayland") == 0)
+            found = parse_xwayland_cmdline(cmdline, length, desktop);
+    }
+    closedir(processes);
+    return found;
+}
+
 /* 找到当前用户的 UU 服务进程（Wine）与 Xwayland 及其 X 凭据。 */
 static int discover(struct side *uu, struct side *desktop)
 {
@@ -396,23 +447,7 @@ static int discover(struct side *uu, struct side *desktop)
         if (!found_desktop && strcmp(strrchr(cmdline, '/') ? strrchr(cmdline, '/') + 1 : cmdline,
                                      "Xwayland") == 0) {
             /* argv：Xwayland :N ... -auth PATH ... */
-            char *argument = cmdline + strlen(cmdline) + 1;
-            char *previous = NULL;
-
-            desktop->display_name[0] = desktop->authority[0] = '\0';
-            while (argument < cmdline + length) {
-                if (argument[0] == ':' && desktop->display_name[0] == '\0' &&
-                    strlen(argument) < sizeof(desktop->display_name))
-                    strcpy(desktop->display_name, argument);
-                if (previous != NULL && strcmp(previous, "-auth") == 0 &&
-                    strlen(argument) < sizeof(desktop->authority))
-                    strcpy(desktop->authority, argument);
-                previous = argument;
-                argument += strlen(argument) + 1;
-            }
-            /* -auth 可选：使用 displayfd 或默认 authority 的合成器仍会暴露
-             * 可用的 Xwayland display。 */
-            found_desktop = desktop->display_name[0] != '\0';
+            found_desktop = parse_xwayland_cmdline(cmdline, length, desktop);
         }
     }
     closedir(processes);
@@ -579,6 +614,7 @@ static void service_event(struct side *side, XEvent *event)
         answer_request(side, &event->xselectionrequest);
     } else if (event->type == SelectionClear) {
         clear_formats(side);
+        side->holds = 0;
         if (files.offered_on == side)
             retire_files();
     }
@@ -1505,13 +1541,24 @@ static int run_bridge(const char *uu_display, const char *desktop_display)
     int64_t next_wake = 0;
     char root[PATH_MAX];
 
-    if (uu_display != NULL) {
+    if (uu_display != NULL && uu_display[0] != '\0') {
         const char *loader = getenv("WINELOADER"), *prefix = getenv("WINEPREFIX");
 
         snprintf(uu.display_name, sizeof(uu.display_name), "%s", uu_display);
         snprintf(desktop.display_name, sizeof(desktop.display_name), "%s", desktop_display);
         snprintf(uu.wine_loader, sizeof(uu.wine_loader), "%s", loader != NULL ? loader : "");
         snprintf(uu.wine_prefix, sizeof(uu.wine_prefix), "%s", prefix != NULL ? prefix : "");
+    } else if (native_x11_only) {
+        const char *configured = getenv("DISPLAY");
+
+        if (configured != NULL && configured[0] != '\0') {
+            snprintf(desktop.display_name, sizeof(desktop.display_name), "%s", configured);
+        } else if (!discover_desktop_display(&desktop)) {
+            log_line("bridge could not find desktop Xwayland display");
+            return 3;
+        }
+        snprintf(uu.display_name, sizeof(uu.display_name), "%s", desktop.display_name);
+        snprintf(uu.authority, sizeof(uu.authority), "%s", desktop.authority);
     } else if (!discover(&uu, &desktop)) {
         return 3;
     }
@@ -1582,15 +1629,24 @@ static int run_bridge(const char *uu_display, const char *desktop_display)
 }
 
 /* Xlib 在连接断开时退出进程，由监督循环重连。测试可指定两个
- * display：uu-clipboard-bridge UU_DISPLAY DESKTOP_DISPLAY。 */
+ * display：uu-clipboard-bridge UU_DISPLAY DESKTOP_DISPLAY；
+ * --native-x11 [DISPLAY] 或 --auto 会在 DISPLAY 缺失时发现 Xwayland。 */
 int main(int argc, char **argv)
 {
     struct sigaction action;
     pid_t worker = 0;
+    int auto_display = 0;
 
-    if (argc != 1 && argc != 3)
+    if (argc == 2 && strcmp(argv[1], "--auto") == 0) {
+        auto_display = 1;
+        native_x11_only = 1;
+    } else if (strcmp(argv[1], "--native-x11") == 0 && (argc == 2 || argc == 3)) {
+        native_x11_only = 1;
+        if (argc == 2 || argv[2][0] == '\0')
+            auto_display = 1;
+    } else if (argc != 1 && argc != 3) {
         return 2;
-    native_x11_only = argc == 3 && strcmp(argv[1], "--native-x11") == 0;
+    }
     memset(&action, 0, sizeof(action));
     action.sa_handler = handle_stop;
     sigaction(SIGTERM, &action, NULL);
@@ -1601,8 +1657,8 @@ int main(int argc, char **argv)
         worker = fork();
         if (worker == 0) {
             signal(SIGTERM, SIG_DFL);
-            _exit(run_bridge(argc == 3 ? (native_x11_only ? argv[2] : argv[1]) : NULL,
-                             argc == 3 ? argv[2] : NULL));
+            _exit(run_bridge(argc == 3 && !auto_display ? (native_x11_only ? argv[2] : argv[1]) : NULL,
+                             argc == 3 && !auto_display ? argv[2] : NULL));
         }
         while (worker > 0 && waitpid(worker, &status, 0) < 0) {
             if (errno == EINTR && stop_requested)
