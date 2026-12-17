@@ -409,6 +409,24 @@ class Portal:
         self.call(REMOTE, name, '(oa{sv}' + signature + ')', (self.session, {}, *values))
 
 
+# UU Linux 4.50 sends IME text as Ctrl+Shift+U, hex digits, Enter.
+# The Plasma locker has no Unicode composition context for this sequence.
+KEYCODE = 'NotifyKeyboardKeycode'
+CTRL, SHIFT, U, ENTER = 29, 42, 22, 28
+HEX_KEYS = dict(zip((11, 2, 3, 4, 5, 6, 7, 8, 9, 10, 30, 48, 46, 32, 18, 33), range(16)))
+US_KEYS = {}
+for first, plain, shifted in (
+        (2, '1234567890-=', '!@#$%^&*()_+'), (16, 'qwertyuiop[]', 'QWERTYUIOP{}'),
+        (30, "asdfghjkl;'`", 'ASDFGHJKL:"~'), (43, '\\zxcvbnm,./', '|ZXCVBNM<>?'),
+        (57, ' ', '')):
+    for shift, row in enumerate((plain, shifted)):
+        US_KEYS.update((ch, (code, bool(shift))) for code, ch in enumerate(row, first))
+
+
+def led_active(suffix):
+    return any(p.read_text().strip() == '1' for p in Path('/sys/class/leds').glob(f'*::{suffix}/brightness'))
+
+
 class Bridge:
     def __init__(self, state_file):
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -711,13 +729,120 @@ class Bridge:
             return None
         raise ValueError('Unsupported Mutter method')
 
+    def locked(self):
+        try:
+            return self.bus.call_sync('org.freedesktop.ScreenSaver', '/ScreenSaver',
+                'org.freedesktop.ScreenSaver', 'GetActive', None, GLib.VariantType.new('(b)'),
+                Gio.DBusCallFlags.NO_AUTO_START, 250, None).unpack()[0]
+        except GLib.Error:
+            return False
+
+    def us_layout(self):
+        def query(method):
+            return self.bus.call_sync('org.kde.keyboard', '/Layouts', 'org.kde.KeyboardLayouts',
+                method, None, None, Gio.DBusCallFlags.NO_AUTO_START, 250, None).unpack()[0]
+        try:
+            return query('getLayoutsList')[query('getLayout')][0] == 'us'
+        except (GLib.Error, IndexError):
+            return False
+
+    def send_key(self, item, name, code, down):
+        self.portal.notify(name, 'iu', (code, int(down)))
+        key = (name, code)
+        item['keys'].add(key) if down else item['keys'].discard(key)
+
+    def flush_prefix(self, item):
+        prefix, _ = item.pop('ime_prefix')
+        for key in prefix:
+            self.send_key(item, KEYCODE, key, True)
+        return GLib.SOURCE_REMOVE
+
+    def locker_key(self, item, code, down):
+        # UU starts each character with left Ctrl, Shift, U. Sending even just
+        # Ctrl+Shift to Plasma can activate an input method shortcut.
+        if 'ime_prefix' in item:
+            prefix, timer = item['ime_prefix']
+            if down and prefix == [CTRL] and code == SHIFT:
+                prefix.append(SHIFT)
+                return True
+            GLib.source_remove(timer)
+            if down and prefix == [CTRL, SHIFT] and code == U:
+                del item['ime_prefix']
+                item['ime_releases'] = {U, SHIFT, CTRL}
+                item['compose'] = (time.monotonic() + 1, None, 0, 0)
+                return True
+            self.flush_prefix(item)
+
+        releases = item.get('ime_releases')
+        if releases:
+            if not down and code in releases:
+                releases.remove(code)
+                if not releases:
+                    del item['ime_releases']
+                return True
+            del item['ime_releases']
+            item.pop('compose', None)
+
+        state = item.pop('compose', None)
+        if state and time.monotonic() < state[0]:
+            deadline, expected, value, count = state
+            if expected is not None:
+                if not down and code == expected:
+                    if code != ENTER:
+                        item['compose'] = (deadline, None, value, count)
+                    elif count and not item['keys'] and self.locked():
+                        self.type_printable(item, value)
+                    return True
+            elif down and not item['keys']:
+                if code == ENTER:
+                    item['compose'] = (deadline, code, value, count)
+                    return True
+                if code in HEX_KEYS and count < 6:
+                    item['compose'] = (deadline, code, value * 16 + HEX_KEYS[code], count + 1)
+                    return True
+        if down and code == CTRL and not item['keys'] and self.locked():
+            item['ime_prefix'] = ([CTRL], GLib.timeout_add(150, self.flush_prefix, item))
+            return True
+        return False
+
+    def type_printable(self, item, value):
+        # Some phone IMEs insert a separator between Han and Latin text.
+        # Ignore just one encoded space after a discarded Han character.
+        deadline = item.pop('han_separator_until', 0)
+        if 0x3400 <= value <= 0x4DBF or 0x4E00 <= value <= 0x9FFF:
+            item['han_separator_until'] = time.monotonic() + 8
+            return
+        if value == 0x20 and time.monotonic() < deadline:
+            return
+        # Never replay unsupported code points as digits or submit a control character.
+        if not 32 <= value <= 126 or not self.us_layout():
+            return
+        char = chr(value)
+        code, shift = US_KEYS[char]
+        if char.isalpha() and led_active('capslock'):
+            shift = not shift
+        if shift:
+            self.send_key(item, KEYCODE, SHIFT, True)
+        try:
+            self.send_key(item, KEYCODE, code, True)
+            self.send_key(item, KEYCODE, code, False)
+        finally:
+            if shift:
+                self.send_key(item, KEYCODE, SHIFT, False)
+
     def input(self, item, name, args):
-        if name in ('NotifyKeyboardKeycode', 'NotifyKeyboardKeysym'):
+        if name != KEYCODE and 'ime_prefix' in item:
+            GLib.source_remove(item['ime_prefix'][1])
+            self.flush_prefix(item)
+        if name in (KEYCODE, 'NotifyKeyboardKeysym'):
             code, down = args
-            self.portal.notify(name, 'iu', (code, int(down)))
-            key = (name, code)
-            item['keys'].add(key) if down else item['keys'].discard(key)
+            if name == KEYCODE and self.locker_key(item, code, down):
+                return
+            if down and (name != KEYCODE or code != 14):  # Backspace may precede the separator.
+                item.pop('han_separator_until', None)
+            self.send_key(item, name, code, down)
         elif name == 'NotifyPointerButton':
+            item.pop('han_separator_until', None)
             code, down = args
             self.portal.notify(name, 'iu', (code, int(down)))
             item['buttons'].add(code) if down else item['buttons'].discard(code)
@@ -767,8 +892,7 @@ class Bridge:
             return GLib.Variant('s', item['session_id'])
         if name in ('CapsLockState', 'NumLockState'):
             suffix = 'capslock' if name == 'CapsLockState' else 'numlock'
-            active = any(p.read_text().strip() == '1' for p in Path('/sys/class/leds').glob(f'*::{suffix}/brightness'))
-            return GLib.Variant('b', active)
+            return GLib.Variant('b', led_active(suffix))
         if name == 'Parameters':
             m = item['monitor']
             width, height = m['width'], m['height']
@@ -785,6 +909,8 @@ class Bridge:
         for child in list(self.objects.values()):
             if child.get('parent') in (path, item.get('session_id', path)):
                 self.stop(child)
+        if 'ime_prefix' in item:
+            GLib.source_remove(item.pop('ime_prefix')[1])
         for name, code in item.get('keys', ()):
             try:
                 self.portal.notify(name, 'iu', (code, 0))

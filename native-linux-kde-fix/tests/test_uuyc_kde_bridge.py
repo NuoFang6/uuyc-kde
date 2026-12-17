@@ -25,6 +25,113 @@ def monitor():
                 scale=1.25, refresh=60, logical_x=100, logical_y=20, primary=True, transform=0)
 
 
+class LockerInputTests(unittest.TestCase):
+    def setUp(self):
+        self.worker = bridge.Bridge.__new__(bridge.Bridge)
+        self.worker.portal = Mock()
+        self.worker.locked = Mock(return_value=True)
+        self.worker.us_layout = Mock(return_value=True)
+        self.item = dict(keys=set())
+        led = patch.object(bridge, 'led_active', return_value=False)
+        self.caps = led.start()
+        self.addCleanup(led.stop)
+
+    def send(self, *events):
+        for key in events:
+            self.worker.input(self.item, 'NotifyKeyboardKeycode', (abs(key), key > 0))
+
+    def output(self):
+        return [code if down else -code for call in self.worker.portal.notify.call_args_list
+                for code, down in [call.args[2]]]
+
+    def compose(self, *digits):
+        self.send(29, 42, 22, -22, -42, -29)
+        for digit in digits:
+            self.send(digit, -digit)
+        self.send(28, -28)
+        self.assertEqual(self.item['keys'], set())
+        self.assertNotIn('compose', self.item)
+
+    def test_consecutive_text_and_manual_enter(self):
+        self.compose(7, 2)  # 61 -> a
+        self.compose(5, 2)  # 41 -> A
+        self.compose(3, 2)  # 21 -> !
+        self.compose(4, 11)  # 30 -> 0
+        self.send(28, -28)
+        self.assertEqual(self.output(), [30, -30] + [42, 30, -30, -42] +
+                         [42, 2, -2, -42] + [11, -11, 28, -28])
+
+    def test_caps_lock_and_hex_letter(self):
+        self.caps.return_value = True
+        self.compose(7, 33)  # 6f -> o
+        self.assertEqual(self.output()[-4:], [42, 24, -24, -42])
+
+    def test_unlocked_passthrough(self):
+        self.worker.locked.return_value = False
+        self.compose(7, 2)
+        self.assertEqual(self.output(), [29, 42, 22, -22, -42, -29, 7, -7, 2, -2, 28, -28])
+
+    def test_no_submit_on_unsupported_input(self):
+        self.compose(32)  # 0d
+        self.compose(5, 18, 3, 32)  # 4e2d
+        self.worker.us_layout.return_value = False
+        self.compose(7, 2)
+        self.assertEqual(self.output(), [])
+
+    def test_unlock_during_sequence(self):
+        self.worker.locked.side_effect = [True, False]
+        self.compose(7, 2)
+        self.assertEqual(self.output(), [])
+
+    def test_chinese_backspace_then_repeated_digit(self):
+        self.compose(5, 18, 3, 32)  # U+4E2D
+        self.assertEqual(self.output(), [])
+        self.send(14, -14)
+        self.compose(4, 10)
+        self.compose(4, 10)
+        self.assertEqual(self.output(), [14, -14, 10, -10, 10, -10])
+
+    def test_ime_separator_after_ignored_han(self):
+        for deletes in range(3):
+            with self.subTest(deletes=deletes):
+                self.worker.portal.reset_mock()
+                self.compose(6, 6, 5, 30)  # U+554A
+                self.send(*([14, -14] * deletes))
+                if deletes < 2:
+                    self.compose(3, 11)  # U+0020 before the next digit
+                self.compose(4, 10)
+                self.compose(3, 11)
+                self.assertEqual(self.output(), [14, -14] * deletes + [10, -10, 57, -57])
+
+    def test_explicit_space_after_han(self):
+        self.compose(6, 6, 5, 30)
+        self.send(57, -57)
+        self.compose(3, 11)
+        self.assertEqual(self.output(), [57, -57, 57, -57])
+
+    def test_han_separator_expires(self):
+        with patch.object(bridge.time, 'monotonic', return_value=100):
+            self.compose(6, 6, 5, 30)
+        with patch.object(bridge.time, 'monotonic', return_value=120):
+            self.compose(3, 11)
+        self.assertEqual(self.output(), [57, -57])
+
+    def test_literal_space_and_shortcuts(self):
+        self.compose(3, 11)
+        keys = [29, 30, -30, -29, 29, 42, -42, -29, 57, -57]
+        self.send(*keys)
+        self.assertEqual(self.output(), [57, -57] + keys)
+
+    def test_interrupted_hex_input(self):
+        self.send(29, 42, 22, -22, -42, -29, 5, -5, 14, -14)
+        self.compose(4, 10)
+        self.assertEqual(self.output(), [14, -14, 10, -10])
+
+    def test_normal_keyboard_and_cancel(self):
+        self.send(30, -30, 14, -14, 29, 42, 22, -22, -42, -29, 1, -1, 28, -28)
+        self.assertEqual(self.output(), [30, -30, 14, -14, 1, -1, 28, -28])
+
+
 class BridgeTests(unittest.TestCase):
     def test_uu_wheel_direction_is_corrected_for_kde_on_both_axes(self):
         worker = bridge.Bridge.__new__(bridge.Bridge)
